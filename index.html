@@ -1464,12 +1464,43 @@ html.light-theme .mq-bottom-tab.active {
   }
 
   let _quotaWarningShown = false;
-  function saveMemoryFallbackToLocalStorage() {
-    if (!useMemoryFallback) return;
+  let _fallbackSaveTimer = null;
+  let _fallbackDirty = false;
+
+  function _getStaticCatalogStoreSet() {
+    if (global.MQBackup && global.MQBackup.STATIC_CATALOG_STORES instanceof Set) {
+      return global.MQBackup.STATIC_CATALOG_STORES;
+    }
+    return new Set([
+      'Achievements', 'ExtendedLevelDefinitions', 'RealmDefinitions', 'AscensionDefinitions',
+      'SkillBranches', 'SkillNodeDefinitions', 'ExtendedAchievementDefinitions', 'AchievementPrerequisites',
+      'MetaAchievementDefinitions', 'ExtendedTitleDefinitions', 'QuestEngineDefinitions', 'ExpeditionDefinitions',
+      'BossPhaseDefinitions', 'CollectionSetDefinitions', 'GuildDefinitions', 'GuildMissionDefinitions',
+      'PetDefinitions', 'PetSpecializations', 'PetSkillDefinitions', 'PetTalentDefinitions',
+      'PetSynergyDefinitions', 'PetRegionalHabitat', 'PetAccessories', 'PetSkillPools',
+      'PetSkillStackingRules', 'BountyEnemyDefinitions', 'RegionalBossDefinitions', 'RegionalBossTerritories',
+      'RegionalBossDifficulty', 'RegionalBossSkills', 'RegionalBossAttackPatterns', 'CombatAnimationAssets',
+      'GrandRegionalCities', 'GrandRegionalCampaignChapters', 'CityOpponentRosters', 'GrandRegionalBossRoster',
+      'WildlifeSpeciesDatabase', 'WildlifeRegionalDistribution', 'WildlifeEducationRecords', 'WildlifeResearchSources',
+      'WildlifeReferenceSources', 'OpponentDefinitions', 'OpponentCharacterProfiles', 'OpponentAbilities',
+      'OpponentAttackPatterns', 'OpponentVisualAssets', 'OpponentUnlockRequirements', 'tk_ExpansionDefinitions'
+    ]);
+  }
+
+  function flushMemoryFallback() {
+    if (!useMemoryFallback || !_fallbackDirty) return;
+    if (_fallbackSaveTimer) {
+      clearTimeout(_fallbackSaveTimer);
+      _fallbackSaveTimer = null;
+    }
+    _fallbackDirty = false;
     try {
+      const staticSet = _getStaticCatalogStoreSet();
       const dump = {};
       for (const s of Object.keys(STORES)) {
-        dump[s] = Array.from(memoryDB[s].values());
+        if (staticSet.has(s)) continue; // Exclude read-only static catalogs from localStorage fallback
+        const vals = memoryDB[s] ? Array.from(memoryDB[s].values()) : [];
+        if (vals.length > 0) dump[s] = vals;
       }
       localStorage.setItem('MQ_FALLBACK_DB_V2', JSON.stringify(dump));
     } catch (e) {
@@ -1479,6 +1510,21 @@ html.light-theme .mq-bottom-tab.active {
         global.MQApp.showToast('⚠️ Penyimpanan lokal hampir penuh. Segera ekspor cadangan data Anda.', 'warning');
       }
     }
+  }
+
+  function saveMemoryFallbackToLocalStorage() {
+    if (!useMemoryFallback) return;
+    _fallbackDirty = true;
+    if (_fallbackSaveTimer) return;
+    _fallbackSaveTimer = setTimeout(() => {
+      _fallbackSaveTimer = null;
+      flushMemoryFallback();
+    }, 120);
+  }
+
+  if (typeof global.addEventListener === 'function') {
+    global.addEventListener('pagehide', () => flushMemoryFallback());
+    global.addEventListener('beforeunload', () => flushMemoryFallback());
   }
 
   function loadMemoryFallbackFromLocalStorage() {
@@ -1605,7 +1651,8 @@ html.light-theme .mq-bottom-tab.active {
     if (!record[kp]) record[kp] = uid(storeName.toLowerCase());
 
     if (useMemoryFallback) {
-      memoryDB[storeName].set(record[kp], structuredClone ? structuredClone(record) : JSON.parse(JSON.stringify(record)));
+      if (!memoryDB[storeName]) memoryDB[storeName] = new Map();
+      memoryDB[storeName].set(record[kp], typeof structuredClone === 'function' ? structuredClone(record) : JSON.parse(JSON.stringify(record)));
       saveMemoryFallbackToLocalStorage();
       return record;
     }
@@ -1614,14 +1661,18 @@ html.light-theme .mq-bottom-tab.active {
       const tx = dbInstance.transaction(storeName, 'readwrite');
       const store = tx.objectStore(storeName);
       const req = store.put(record);
-      req.onsuccess = () => resolve(record);
-      req.onerror = () => reject(req.error);
+      req.onerror = () => reject(req.error || new Error(`Gagal menyimpan ke ${storeName}`));
+      tx.oncomplete = () => resolve(record);
+      tx.onerror = () => reject(tx.error || new Error(`Transaksi gagal pada ${storeName}`));
+      tx.onabort = () => reject(tx.error || new Error(`Transaksi dibatalkan pada ${storeName} (kemungkinan kuota penuh)`));
     });
   }
 
   async function putMany(storeName, records) {
+    if (!STORES[storeName]) throw new Error(`Invalid store: ${storeName}`);
     if (!Array.isArray(records) || records.length === 0) return [];
     if (useMemoryFallback) {
+      if (!memoryDB[storeName]) memoryDB[storeName] = new Map();
       const kp = STORES[storeName].keyPath;
       for (const r of records) {
         if (!r[kp]) r[kp] = uid(storeName.toLowerCase());
@@ -1639,8 +1690,25 @@ html.light-theme .mq-bottom-tab.active {
         store.put(r);
       }
       tx.oncomplete = () => resolve(records);
-      tx.onerror = () => reject(tx.error);
+      tx.onerror = () => reject(tx.error || new Error(`Batch write gagal pada ${storeName}`));
+      tx.onabort = () => reject(tx.error || new Error(`Batch write dibatalkan pada ${storeName} (kemungkinan kuota penuh)`));
     });
+  }
+
+  async function putManyChunked(storeName, records, chunkSize = 500, onChunk = null) {
+    if (!Array.isArray(records) || records.length === 0) return [];
+    const step = Math.max(50, Number(chunkSize) || 500);
+    if (records.length <= step) {
+      const res = await putMany(storeName, records);
+      if (typeof onChunk === 'function') onChunk(records.length, records.length);
+      return res;
+    }
+    for (let i = 0; i < records.length; i += step) {
+      const slice = records.slice(i, i + step);
+      await putMany(storeName, slice);
+      if (typeof onChunk === 'function') onChunk(Math.min(i + step, records.length), records.length);
+    }
+    return records;
   }
 
   async function get(storeName, key) {
@@ -1693,7 +1761,7 @@ html.light-theme .mq-bottom-tab.active {
 
   async function remove(storeName, key) {
     if (useMemoryFallback) {
-      memoryDB[storeName].delete(key);
+      if (memoryDB[storeName]) memoryDB[storeName].delete(key);
       saveMemoryFallbackToLocalStorage();
       return true;
     }
@@ -1701,14 +1769,16 @@ html.light-theme .mq-bottom-tab.active {
       const tx = dbInstance.transaction(storeName, 'readwrite');
       const store = tx.objectStore(storeName);
       const req = store.delete(key);
-      req.onsuccess = () => resolve(true);
       req.onerror = () => reject(req.error);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error(`Delete dibatalkan pada ${storeName}`));
     });
   }
 
   async function clearStore(storeName) {
     if (useMemoryFallback) {
-      memoryDB[storeName].clear();
+      if (memoryDB[storeName]) memoryDB[storeName].clear();
       saveMemoryFallbackToLocalStorage();
       return true;
     }
@@ -1716,8 +1786,10 @@ html.light-theme .mq-bottom-tab.active {
       const tx = dbInstance.transaction(storeName, 'readwrite');
       const store = tx.objectStore(storeName);
       const req = store.clear();
-      req.onsuccess = () => resolve(true);
       req.onerror = () => reject(req.error);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = () => reject(tx.error || new Error(`Clear dibatalkan pada ${storeName}`));
     });
   }
 
@@ -1728,12 +1800,89 @@ html.light-theme .mq-bottom-tab.active {
     await seedDefaultAchievements();
   }
 
-  async function exportRawStores() {
+  async function exportStores(storeNames) {
+    const requested = Array.isArray(storeNames) && storeNames.length > 0
+      ? storeNames.filter(s => Boolean(STORES[s]))
+      : Object.keys(STORES);
     const result = {};
-    for (const s of Object.keys(STORES)) {
-      result[s] = await getAll(s);
+    if (requested.length === 0) return result;
+
+    if (useMemoryFallback || !dbInstance) {
+      for (const s of requested) {
+        result[s] = await getAll(s);
+      }
+      return result;
     }
-    return result;
+
+    // Filter to stores that actually exist in the opened IDBDatabase instance
+    const existing = requested.filter(s => dbInstance.objectStoreNames && dbInstance.objectStoreNames.contains(s));
+    for (const s of requested) {
+      if (!existing.includes(s)) result[s] = [];
+    }
+    if (existing.length === 0) return result;
+
+    // Single consistent multi-store readonly transaction (atomic snapshot)
+    try {
+      return await new Promise((resolve, reject) => {
+        const tx = dbInstance.transaction(existing, 'readonly');
+        for (const s of existing) {
+          const req = tx.objectStore(s).getAll();
+          req.onsuccess = () => { result[s] = req.result || []; };
+          req.onerror = () => reject(req.error);
+        }
+        tx.oncomplete = () => resolve(result);
+        tx.onerror = () => reject(tx.error);
+        tx.onabort = () => reject(tx.error || new Error('Snapshot readonly transaction aborted'));
+      });
+    } catch (e) {
+      // Safe fallback to per-store reads if multi-store transaction is unsupported by an environment
+      for (const s of existing) {
+        result[s] = await getAll(s);
+      }
+      return result;
+    }
+  }
+
+  async function exportRawStores(storeNames) {
+    return exportStores(storeNames);
+  }
+
+  async function getStorageQuotaInfo() {
+    let usageBytes = null;
+    let quotaBytes = null;
+    try {
+      if (global.navigator && global.navigator.storage && typeof global.navigator.storage.estimate === 'function') {
+        const est = await global.navigator.storage.estimate();
+        if (est && typeof est.usage === 'number') usageBytes = est.usage;
+        if (est && typeof est.quota === 'number') quotaBytes = est.quota;
+      }
+    } catch (e) {}
+    let localStorageBytes = 0;
+    let localStorageKeys = 0;
+    try {
+      if (typeof localStorage !== 'undefined') {
+        localStorageKeys = localStorage.length;
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          const v = localStorage.getItem(k) || '';
+          localStorageBytes += (k.length + v.length) * 2;
+        }
+      }
+    } catch (e) {}
+    const ratioPct = (usageBytes !== null && quotaBytes && quotaBytes > 0)
+      ? Math.min(100, Math.round((usageBytes / quotaBytes) * 1000) / 10)
+      : null;
+    return {
+      usageBytes,
+      quotaBytes,
+      ratioPct,
+      isNearFull: ratioPct !== null && ratioPct >= 80,
+      isCritical: ratioPct !== null && ratioPct >= 92,
+      persistent: persistentStorageGranted,
+      useMemoryFallback,
+      localStorageBytes,
+      localStorageKeys
+    };
   }
 
   // Section 2.2 Exact Cumulative XP Formula: XP(L) = ceil(100 * (L - 1)^1.75)
@@ -1913,6 +2062,7 @@ html.light-theme .mq-bottom-tab.active {
     initDB,
     put,
     putMany,
+    putManyChunked,
     get,
     getAll,
     getByIndex,
@@ -1920,7 +2070,10 @@ html.light-theme .mq-bottom-tab.active {
     remove,
     clearStore,
     clearAllStores,
+    exportStores,
     exportRawStores,
+    flushMemoryFallback,
+    getStorageQuotaInfo,
     getRequiredXPForLevel,
     getLevelFromXP,
     getLevelInfo,
@@ -4096,17 +4249,186 @@ html.light-theme .mq-bottom-tab.active {
 
 // ====== MODULE: js/backup.js ======
 /**
- * Mandarin Quest — Complete Database Backup, Migration, ZIP & AES-GCM Encryption Engine (js/backup.js)
+ * Mandarin Quest — Complete Database Backup, Migration, Compressed ZIP (DEFLATE) & AES-GCM Encryption Engine (js/backup.js)
  * Features:
- * - Pure JS ZIP Archive Builder & Reader (zero external dependencies, 100% offline capable)
- * - AES-GCM 256-bit Encrypted Backup with PBKDF2 key derivation
- * - Full Database Export (all 18 stores, no plaintext passwords)
+ * - Pure JS ZIP Archive Builder & Reader with native DEFLATE (PKZIP Method 8) compression + STORE fallback
+ * - AES-GCM 256-bit Encrypted Backup (Deflate-then-Encrypt + Base64, backward-compatible with legacy Hex backups)
+ * - Smart Slim Export: automatically excludes read-only hardcoded static game catalogs, strips regeneratable SVG snapshots,
+ *   deduplicates identical diary photo blobs, omits empty store arrays, and minifies JSON (100% lossless user progress)
  * - Validation, Schema Version Check, Pre-Import Summary Preview
- * - Automatic Pre-Replace Safety Backup
+ * - Automatic Pre-Replace Safety Backup (preserves static catalogs when restoring slim backups)
  * - Replace Existing Database OR Merge Data (deduplicated without losing history)
  */
 (function(global) {
   'use strict';
+
+  // Read-only static game catalog stores hardcoded in the app and auto-seeded on startup.
+  // Excluding them from backups saves ~2.6-3.2 MB raw JSON without losing any user progress.
+  const STATIC_CATALOG_STORES = new Set([
+    'Achievements',
+    'ExtendedLevelDefinitions',
+    'RealmDefinitions',
+    'AscensionDefinitions',
+    'SkillBranches',
+    'SkillNodeDefinitions',
+    'ExtendedAchievementDefinitions',
+    'AchievementPrerequisites',
+    'MetaAchievementDefinitions',
+    'ExtendedTitleDefinitions',
+    'QuestEngineDefinitions',
+    'ExpeditionDefinitions',
+    'BossPhaseDefinitions',
+    'CollectionSetDefinitions',
+    'GuildDefinitions',
+    'GuildMissionDefinitions',
+    'PetDefinitions',
+    'PetSpecializations',
+    'PetSkillDefinitions',
+    'PetTalentDefinitions',
+    'PetSynergyDefinitions',
+    'PetRegionalHabitat',
+    'PetAccessories',
+    'PetSkillPools',
+    'PetSkillStackingRules',
+    'BountyEnemyDefinitions',
+    'RegionalBossDefinitions',
+    'RegionalBossTerritories',
+    'RegionalBossDifficulty',
+    'RegionalBossSkills',
+    'RegionalBossAttackPatterns',
+    'CombatAnimationAssets',
+    'GrandRegionalCities',
+    'GrandRegionalCampaignChapters',
+    'CityOpponentRosters',
+    'GrandRegionalBossRoster',
+    'WildlifeSpeciesDatabase',
+    'WildlifeRegionalDistribution',
+    'WildlifeEducationRecords',
+    'WildlifeResearchSources',
+    'WildlifeReferenceSources',
+    'OpponentDefinitions',
+    'OpponentCharacterProfiles',
+    'OpponentAbilities',
+    'OpponentAttackPatterns',
+    'OpponentVisualAssets',
+    'OpponentUnlockRequirements',
+    'tk_ExpansionDefinitions'
+  ]);
+
+  const APP_VERSION = '15.0';
+  const BACKUP_TYPE_STRUCTURED = 'mandarin-app-backup';
+
+  // Logical category mapping for Structured Portable JSON Export (zero duplication: every user store belongs to 1 category)
+  const STRUCTURED_STORE_CATEGORIES = {
+    userProfile: ['Users', 'UserTitleRecords', 'PlayerPersonalRecords', 'HallOfLegendsRecords'],
+    settings: ['UserSettings', 'CoursePreferences', 'CourseArcadePrefs'],
+    learningProgress: [
+      'StudyPlans', 'StudyPlanTopics', 'StudySchedules', 'StudyPlanHistory',
+      'LearningSessions', 'AnswerHistory', 'XPTransactions', 'ParagonRecords',
+      'UserSkillNodes', 'SkillPointLedger', 'QuestChainChapters', 'AnnualQuestRecords',
+      'ProgressionMilestoneHistory', 'UserCollectionProgress', 'MigrationLogs'
+    ],
+    vocabularyData: ['Topics', 'Vocabulary', 'VocabularyProgress'],
+    srsData: ['SRSRecords'],
+    courseData: ['Courses', 'CourseTopics', 'CourseSessions', 'CourseAnswerHistory', 'CourseStatistics', 'GeneratedCourseHistory'],
+    arcadeData: ['CourseArcadeScores'],
+    pacemakerData: ['EndlessArenaSessions', 'EndlessWaveHistory'],
+    achievements: ['UserAchievements', 'AchievementTierProgress', 'UserMetaAchievements', 'CompanionAchievements', 'PetCollectionAchievements', 'tk_ExpansionAchievements'],
+    statistics: ['DailyStatistics', 'WeeklyReports', 'PlayerCombatStatistics', 'BossCombatStatistics', 'PetPerformanceStatistics', 'PetPartyStatistics'],
+    personalData: [
+      'CompanionProfiles', 'CompanionBondLedger', 'CompanionMemories', 'CompanionChatHistory',
+      'CoupleDiaryEntries', 'CoupleDiaryMedia', 'CoupleAnniversaries',
+      'UserGuildMissions', 'GuildRankRecords', 'GuildRewardLedger',
+      'UserPetCollection', 'PetProgressRecords', 'PetBondRecords', 'PetExperienceLedger',
+      'UserPetAccessories', 'PetInteractions', 'PetIndividuals', 'PetIndividualTraits',
+      'PetSkillGenerationSeeds', 'PetSkillUpgradeHistory', 'PetSkillPointsLedger',
+      'PetSessionSelection', 'PetSessionEffects', 'PetEffectActivationHistory',
+      'PetPartyDefinitions', 'PetPartyMembers', 'PetPartySlots', 'UserActivePetParties',
+      'PetTeamSynergies', 'PetPartySessionRecords', 'PetPartySkillActivations', 'PetPartyXPHistory'
+    ],
+    rpgAndConquestData: [
+      'WorldMapProgress', 'UserExpeditionProgress', 'BossVictoryRecords', 'BossBattleSessions', 'BossRewardLedger',
+      'RegionalConquestProgress', 'RegionalBossBattleSessions', 'RegionalBossBattleHistory',
+      'CombatQuestions', 'CombatAnswerHistory', 'CombatDamageLedger', 'CombatHPHistory',
+      'BountyHuntSessions', 'CombatRewardLedger',
+      'GrandCityExplorationProgress', 'GrandCityActivityHistory',
+      'OpponentBattleHistory', 'OpponentRewardLedger', 'CityCompletionRecords',
+      'RegionalCompletionRecords', 'OpponentCollectionRecords',
+      'tk_HistoricalBattleHistory', 'tk_KingdomProgress', 'tk_CommanderyProgress', 'tk_CountyExplorationProgress',
+      'hist_ExpansionBattleHistory', 'hist_ExpansionProgress', 'hist_ExpansionMissions', 'tk_ExpansionRewards'
+    ]
+  };
+
+  // Ephemeral stores excluded from user backups & eligible for safe cache cleanup
+  const EPHEMERAL_CACHE_STORES = new Set(['GeneratedEnemyInstances']);
+
+  const STORE_TO_CATEGORY = (() => {
+    const map = new Map();
+    for (const [cat, list] of Object.entries(STRUCTURED_STORE_CATEGORIES)) {
+      for (const s of list) map.set(s, cat);
+    }
+    return map;
+  })();
+
+  function supportsGzip() {
+    return typeof CompressionStream !== 'undefined' && typeof DecompressionStream !== 'undefined';
+  }
+
+  function isGzipBytes(u8) {
+    return u8 instanceof Uint8Array && u8.length >= 2 && u8[0] === 0x1f && u8[1] === 0x8b;
+  }
+
+  async function gzipBytes(u8) {
+    if (!(u8 instanceof Uint8Array)) throw new Error('Input gzip harus Uint8Array.');
+    if (isGzipBytes(u8)) return u8; // Never double-compress already gzipped data
+    if (!supportsGzip()) return u8;
+    const cs = new CompressionStream('gzip');
+    const writer = cs.writable.getWriter();
+    writer.write(u8);
+    writer.close();
+    const out = await new Response(cs.readable).arrayBuffer();
+    return new Uint8Array(out);
+  }
+
+  async function gunzipBytes(u8) {
+    if (!(u8 instanceof Uint8Array) || !isGzipBytes(u8)) return u8;
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('Browser ini belum mendukung dekompresi Gzip (.json.gz).');
+    }
+    const ds = new DecompressionStream('gzip');
+    const writer = ds.writable.getWriter();
+    writer.write(u8);
+    writer.close();
+    const out = await new Response(ds.readable).arrayBuffer();
+    return new Uint8Array(out);
+  }
+
+  async function computeIntegrityChecksum(strOrBytes) {
+    const bytes = (strOrBytes instanceof Uint8Array)
+      ? strOrBytes
+      : new TextEncoder().encode(String(strOrBytes || ''));
+    try {
+      if (global.crypto && global.crypto.subtle && typeof global.crypto.subtle.digest === 'function') {
+        const digest = await global.crypto.subtle.digest('SHA-256', bytes);
+        const hex = Array.from(new Uint8Array(digest)).map(b => b.toString(16).padStart(2, '0')).join('');
+        return { algorithm: 'SHA-256', checksum: hex };
+      }
+    } catch (e) {}
+    const hex = crc32(bytes).toString(16).padStart(8, '0');
+    return { algorithm: 'CRC32', checksum: hex };
+  }
+
+  function _canonicalizeStoresJson(storesObj) {
+    const sorted = {};
+    const keys = Object.keys(storesObj || {}).sort();
+    for (const k of keys) {
+      const arr = storesObj[k];
+      if (Array.isArray(arr) && arr.length > 0) {
+        sorted[k] = arr;
+      }
+    }
+    return JSON.stringify(sorted);
+  }
 
   // CRC32 Table for standard PKZIP creation
   const CRC_TABLE = (function() {
@@ -4149,20 +4471,71 @@ html.light-theme .mq-bottom-tab.active {
     return (buf[offset] | (buf[offset + 1] << 8) | (buf[offset + 2] << 16) | (buf[offset + 3] << 24)) >>> 0;
   }
 
-  // Creates an uncompressed (STORE method 0) standard ZIP Uint8Array from { filename: string | Uint8Array }
-  function createZipArchive(filesMap) {
-    const enc = new TextEncoder();
-    const entries = [];
+  function bytesToBase64(u8) {
+    if (typeof Buffer !== 'undefined' && typeof btoa === 'undefined') {
+      return Buffer.from(u8).toString('base64');
+    }
+    const chunkSize = 0x8000;
+    let binary = '';
+    for (let i = 0; i < u8.length; i += chunkSize) {
+      const sub = u8.subarray(i, Math.min(i + chunkSize, u8.length));
+      binary += String.fromCharCode.apply(null, sub);
+    }
+    return btoa(binary);
+  }
+
+  function base64ToBytes(b64) {
+    if (typeof Buffer !== 'undefined' && typeof atob === 'undefined') {
+      return new Uint8Array(Buffer.from(String(b64), 'base64'));
+    }
+    const binary = atob(String(b64));
+    const len = binary.length;
+    const out = new Uint8Array(len);
+    for (let i = 0; i < len; i++) {
+      out[i] = binary.charCodeAt(i);
+    }
+    return out;
+  }
+
+  async function deflateRawBytes(u8) {
+    if (typeof CompressionStream === 'undefined') return null;
+    try {
+      const cs = new CompressionStream('deflate-raw');
+      const writer = cs.writable.getWriter();
+      const readPromise = new Response(cs.readable).arrayBuffer();
+      const writePromise = (async () => {
+        await writer.write(u8);
+        await writer.close();
+      })();
+      const [ab] = await Promise.all([readPromise, writePromise]);
+      return new Uint8Array(ab);
+    } catch (e) {
+      return null;
+    }
+  }
+
+  async function inflateRawBytes(u8) {
+    if (typeof DecompressionStream === 'undefined') {
+      throw new Error('Browser tidak mendukung DecompressionStream untuk membaca arsip terkompresi.');
+    }
+    const ds = new DecompressionStream('deflate-raw');
+    const writer = ds.writable.getWriter();
+    const readPromise = new Response(ds.readable).arrayBuffer();
+    const writePromise = (async () => {
+      await writer.write(u8);
+      await writer.close();
+    })();
+    const [ab] = await Promise.all([readPromise, writePromise]);
+    return new Uint8Array(ab);
+  }
+
+  function buildZipBytesFromEntries(entries) {
     let totalLocalSize = 0;
     let totalCentralSize = 0;
-
-    for (const [name, content] of Object.entries(filesMap)) {
-      const nameBytes = enc.encode(name);
-      const dataBytes = content instanceof Uint8Array ? content : enc.encode(String(content));
-      const crc = crc32(dataBytes);
-      entries.push({ nameBytes, dataBytes, crc, offset: totalLocalSize });
-      totalLocalSize += 30 + nameBytes.length + dataBytes.length;
-      totalCentralSize += 46 + nameBytes.length;
+    for (const entry of entries) {
+      entry.offset = totalLocalSize;
+      totalLocalSize += 30 + entry.nameBytes.length + entry.compBytes.length;
+      totalCentralSize += 46 + entry.nameBytes.length;
     }
 
     const totalSize = totalLocalSize + totalCentralSize + 22;
@@ -4174,18 +4547,18 @@ html.light-theme .mq-bottom-tab.active {
       writeU32LE(out, ptr, 0x04034b50); // Local file header signature
       writeU16LE(out, ptr + 4, 20);     // Version needed to extract
       writeU16LE(out, ptr + 6, 0x0800); // UTF-8 filename flag
-      writeU16LE(out, ptr + 8, 0);      // Compression method: 0 (STORE)
+      writeU16LE(out, ptr + 8, entry.method); // 0 = STORE, 8 = DEFLATE
       writeU16LE(out, ptr + 10, 0);     // Mod time
       writeU16LE(out, ptr + 12, 0x576d);// Mod date
       writeU32LE(out, ptr + 14, entry.crc);
-      writeU32LE(out, ptr + 18, entry.dataBytes.length);
-      writeU32LE(out, ptr + 22, entry.dataBytes.length);
+      writeU32LE(out, ptr + 18, entry.compBytes.length);
+      writeU32LE(out, ptr + 22, entry.uncompSize);
       writeU16LE(out, ptr + 26, entry.nameBytes.length);
       writeU16LE(out, ptr + 28, 0);     // Extra field length
       out.set(entry.nameBytes, ptr + 30);
       ptr += 30 + entry.nameBytes.length;
-      out.set(entry.dataBytes, ptr);
-      ptr += entry.dataBytes.length;
+      out.set(entry.compBytes, ptr);
+      ptr += entry.compBytes.length;
     }
 
     const centralDirOffset = ptr;
@@ -4195,12 +4568,12 @@ html.light-theme .mq-bottom-tab.active {
       writeU16LE(out, ptr + 4, 20);     // Version made by
       writeU16LE(out, ptr + 6, 20);     // Version needed
       writeU16LE(out, ptr + 8, 0x0800); // UTF-8 flag
-      writeU16LE(out, ptr + 10, 0);     // Method 0 (STORE)
+      writeU16LE(out, ptr + 10, entry.method);
       writeU16LE(out, ptr + 12, 0);
       writeU16LE(out, ptr + 14, 0x576d);
       writeU32LE(out, ptr + 16, entry.crc);
-      writeU32LE(out, ptr + 20, entry.dataBytes.length);
-      writeU32LE(out, ptr + 24, entry.dataBytes.length);
+      writeU32LE(out, ptr + 20, entry.compBytes.length);
+      writeU32LE(out, ptr + 24, entry.uncompSize);
       writeU16LE(out, ptr + 28, entry.nameBytes.length);
       writeU16LE(out, ptr + 30, 0);     // Extra len
       writeU16LE(out, ptr + 32, 0);     // Comment len
@@ -4225,6 +4598,52 @@ html.light-theme .mq-bottom-tab.active {
     return out;
   }
 
+  // Synchronous uncompressed (STORE method 0) ZIP builder (kept for backward compatibility)
+  function createZipArchive(filesMap) {
+    const enc = new TextEncoder();
+    const entries = [];
+    for (const [name, content] of Object.entries(filesMap)) {
+      const nameBytes = enc.encode(name);
+      const dataBytes = content instanceof Uint8Array ? content : enc.encode(String(content));
+      entries.push({
+        nameBytes,
+        compBytes: dataBytes,
+        uncompSize: dataBytes.length,
+        crc: crc32(dataBytes),
+        method: 0
+      });
+    }
+    return buildZipBytesFromEntries(entries);
+  }
+
+  // Async DEFLATE-compressed (PKZIP Method 8) ZIP builder with automatic STORE fallback
+  async function createCompressedZipArchive(filesMap) {
+    const enc = new TextEncoder();
+    const entries = [];
+    for (const [name, content] of Object.entries(filesMap)) {
+      const nameBytes = enc.encode(name);
+      const dataBytes = content instanceof Uint8Array ? content : enc.encode(String(content));
+      const crc = crc32(dataBytes);
+      let compBytes = dataBytes;
+      let method = 0;
+      if (dataBytes.length > 64) {
+        const deflated = await deflateRawBytes(dataBytes);
+        if (deflated && deflated.length < dataBytes.length) {
+          compBytes = deflated;
+          method = 8;
+        }
+      }
+      entries.push({
+        nameBytes,
+        compBytes,
+        uncompSize: dataBytes.length,
+        crc,
+        method
+      });
+    }
+    return buildZipBytesFromEntries(entries);
+  }
+
   // Reads a STORE-compressed or Deflate-compressed ZIP archive
   async function extractZipArchive(u8) {
     const dec = new TextDecoder('utf-8');
@@ -4244,13 +4663,8 @@ html.light-theme .mq-bottom-tab.active {
       if (method === 0) {
         files[name] = dec.decode(compData);
       } else if (method === 8 && typeof DecompressionStream !== 'undefined') {
-        const ds = new DecompressionStream('deflate-raw');
-        const writer = ds.writable.getWriter();
-        writer.write(compData);
-        writer.close();
-        const resp = new Response(ds.readable);
-        const ab = await resp.arrayBuffer();
-        files[name] = dec.decode(new Uint8Array(ab));
+        const inflated = await inflateRawBytes(compData);
+        files[name] = dec.decode(inflated);
       } else {
         throw new Error(`Metode kompresi ZIP (${method}) tidak didukung tanpa DecompressionStream.`);
       }
@@ -4289,22 +4703,34 @@ html.light-theme .mq-bottom-tab.active {
     const saltBytes = global.MQAuth.hexToBytes(saltHex);
     const ivBytes = global.MQAuth.hexToBytes(ivHex);
     const enc = new TextEncoder();
-    const plainBytes = enc.encode(jsonString);
+    const rawPlainBytes = enc.encode(jsonString);
+
+    // Compress before encrypting so ciphertext stays compact (since ciphertext itself cannot be compressed by ZIP)
+    let payloadBytes = rawPlainBytes;
+    let compressed = null;
+    if (rawPlainBytes.length > 64) {
+      const deflated = await deflateRawBytes(rawPlainBytes);
+      if (deflated && deflated.length < rawPlainBytes.length) {
+        payloadBytes = deflated;
+        compressed = 'deflate-raw';
+      }
+    }
 
     if (global.crypto && global.crypto.subtle) {
       const key = await deriveAesGcmKey(password, saltBytes);
       const cipherBuf = await global.crypto.subtle.encrypt(
         { name: 'AES-GCM', iv: ivBytes },
         key,
-        plainBytes
+        payloadBytes
       );
       return {
         cipher: 'AES-GCM-256',
         kdf: 'PBKDF2-SHA256',
         iterations: 60000,
+        compressed,
         saltHex,
         ivHex,
-        ciphertextHex: global.MQAuth.bytesToHex(new Uint8Array(cipherBuf))
+        ciphertextBase64: bytesToBase64(new Uint8Array(cipherBuf))
       };
     } else {
       throw new Error('Browser tidak mendukung Web Crypto AES-GCM.');
@@ -4312,12 +4738,14 @@ html.light-theme .mq-bottom-tab.active {
   }
 
   async function decryptPayloadAesGcm(encryptedObj, password) {
-    if (!encryptedObj || !encryptedObj.saltHex || !encryptedObj.ivHex || !encryptedObj.ciphertextHex) {
+    if (!encryptedObj || !encryptedObj.saltHex || !encryptedObj.ivHex || (!encryptedObj.ciphertextBase64 && !encryptedObj.ciphertextHex)) {
       throw new Error('Format paket enkripsi tidak valid.');
     }
     const saltBytes = global.MQAuth.hexToBytes(encryptedObj.saltHex);
     const ivBytes = global.MQAuth.hexToBytes(encryptedObj.ivHex);
-    const cipherBytes = global.MQAuth.hexToBytes(encryptedObj.ciphertextHex);
+    const cipherBytes = encryptedObj.ciphertextBase64
+      ? base64ToBytes(encryptedObj.ciphertextBase64)
+      : global.MQAuth.hexToBytes(encryptedObj.ciphertextHex);
     try {
       const key = await deriveAesGcmKey(password, saltBytes);
       const plainBuf = await global.crypto.subtle.decrypt(
@@ -4325,80 +4753,278 @@ html.light-theme .mq-bottom-tab.active {
         key,
         cipherBytes
       );
+      let plainBytes = new Uint8Array(plainBuf);
+      if (encryptedObj.compressed === 'deflate-raw') {
+        plainBytes = await inflateRawBytes(plainBytes);
+      }
       const dec = new TextDecoder('utf-8');
-      return dec.decode(new Uint8Array(plainBuf));
+      return dec.decode(plainBytes);
     } catch (e) {
       throw new Error('Gagal mendekripsi backup: Password backup salah atau arsip rusak.');
     }
   }
 
-  async function buildBackupPackage({ userId = null, encryptPassword = '', excludeLargeMedia = false } = {}) {
-    const allStores = await global.MQDB.exportRawStores();
-    const now = global.MQDB.getNowISO();
+  function _getUserStoreNames(includeStaticCatalogs = false, includeEphemeral = false) {
+    return Object.keys(global.MQDB.STORES).filter(s => {
+      if (!includeStaticCatalogs && STATIC_CATALOG_STORES.has(s)) return false;
+      if (!includeEphemeral && EPHEMERAL_CACHE_STORES.has(s)) return false;
+      return true;
+    });
+  }
+
+  function _sanitizeAndOptimizeStores(allStores, { excludeLargeMedia = false, includeBackupMetadata = true } = {}) {
+    const cleaned = {};
+    for (const [k, v] of Object.entries(allStores || {})) {
+      cleaned[k] = Array.isArray(v) ? v : [];
+    }
 
     // Ensure no plaintext password ever exists in Users store
-    allStores.Users = (allStores.Users || []).map(u => {
-      const clean = { ...u };
-      delete clean.password;
-      delete clean.plainPassword;
-      return clean;
-    });
+    if (Array.isArray(cleaned.Users)) {
+      cleaned.Users = cleaned.Users.map(u => {
+        const copy = { ...u };
+        delete copy.password;
+        delete copy.plainPassword;
+        return copy;
+      });
+    }
 
-    // Section 4.5: Option to exclude large media blobs from backup while keeping all diary/guild/pet records intact
+    // Cap exported BackupMetadata history to latest 20 records (or omit in portable JSON)
+    if (!includeBackupMetadata) {
+      delete cleaned.BackupMetadata;
+    } else if (Array.isArray(cleaned.BackupMetadata) && cleaned.BackupMetadata.length > 20) {
+      cleaned.BackupMetadata = [...cleaned.BackupMetadata]
+        .sort((a, b) => (b.exportedAt || '').localeCompare(a.exportedAt || ''))
+        .slice(0, 20);
+    }
+
     if (excludeLargeMedia) {
-      allStores.CoupleDiaryMedia = [];
-      allStores.CoupleDiaryEntries = (allStores.CoupleDiaryEntries || []).map(entry => ({
+      cleaned.CoupleDiaryMedia = [];
+      cleaned.CoupleDiaryEntries = (cleaned.CoupleDiaryEntries || []).map(entry => ({
         ...entry,
         userPhotoDataUrl: null,
         snapshotDataUrl: null,
         mediaExcludedInBackup: true
       }));
-      allStores.CompanionProfiles = (allStores.CompanionProfiles || []).map(prof => ({
+      cleaned.CompanionProfiles = (cleaned.CompanionProfiles || []).map(prof => ({
         ...prof,
         photoDataUrl: null
       }));
+    } else {
+      // Lossless media optimization:
+      // 1) Strip regeneratable SVG snapshotDataUrl
+      // 2) Deduplicate identical photo dataUrl between CoupleDiaryEntries and CoupleDiaryMedia (rehydrated on import)
+      const diaryPhotoById = new Map();
+      if (Array.isArray(cleaned.CoupleDiaryEntries)) {
+        cleaned.CoupleDiaryEntries = cleaned.CoupleDiaryEntries.map(entry => {
+          if (!entry) return entry;
+          if (entry.id && entry.userPhotoDataUrl) {
+            diaryPhotoById.set(entry.id, entry.userPhotoDataUrl);
+          }
+          if (typeof entry.snapshotDataUrl === 'string' && entry.snapshotDataUrl.startsWith('data:image/svg+xml')) {
+            return { ...entry, snapshotDataUrl: null };
+          }
+          return entry;
+        });
+      }
+      if (Array.isArray(cleaned.CoupleDiaryMedia) && diaryPhotoById.size > 0) {
+        cleaned.CoupleDiaryMedia = cleaned.CoupleDiaryMedia.map(item => {
+          if (item && item.memoryId && item.dataUrl && diaryPhotoById.get(item.memoryId) === item.dataUrl) {
+            return { ...item, dataUrl: null, _dedupedFromDiaryEntryId: item.memoryId };
+          }
+          return item;
+        });
+      }
     }
 
-    const summary = {
+    const compactStores = {};
+    const counts = {};
+    let totalRecords = 0;
+    for (const [k, arr] of Object.entries(cleaned)) {
+      const len = Array.isArray(arr) ? arr.length : 0;
+      if (len > 0) {
+        counts[k] = len;
+        compactStores[k] = arr;
+        totalRecords += len;
+      }
+    }
+    return { compactStores, counts, totalRecords };
+  }
+
+  async function exportStructuredJsonBackup({
+    userId = null,
+    compressGzip = false,
+    excludeLargeMedia = false,
+    onProgress = null
+  } = {}) {
+    const emit = (pct, msg) => { if (typeof onProgress === 'function') onProgress(pct, msg); };
+    emit(10, 'Membaca data pengguna dari IndexedDB...');
+    const targetStores = _getUserStoreNames(false, false);
+    const rawStores = await global.MQDB.exportStores(targetStores);
+    const now = global.MQDB.getNowISO();
+
+    emit(40, 'Mengoptimalkan & mengelompokkan struktur JSON...');
+    const { compactStores, counts, totalRecords } = _sanitizeAndOptimizeStores(rawStores, {
+      excludeLargeMedia,
+      includeBackupMetadata: false
+    });
+
+    // Organize stores cleanly into non-empty top-level categories (zero duplication)
+    const categorizedData = {};
+    for (const [storeName, arr] of Object.entries(compactStores)) {
+      const cat = STORE_TO_CATEGORY.get(storeName) || 'learningProgress';
+      if (!categorizedData[cat]) categorizedData[cat] = {};
+      categorizedData[cat][storeName] = arr;
+    }
+
+    const canonicalStoresStr = _canonicalizeStoresJson(compactStores);
+    emit(65, 'Menghitung checksum integritas (SHA-256)...');
+    const integrity = await computeIntegrityChecksum(canonicalStoresStr);
+
+    const payloadObj = {
+      backupType: BACKUP_TYPE_STRUCTURED,
       schemaVersion: global.MQDB.DB_VERSION,
+      appVersion: APP_VERSION,
+      createdAt: now,
+      metadata: {
+        appName: 'Mandarin Quest',
+        exportedByUserId: userId || 'ALL_PROFILES',
+        excludedStaticCatalogs: true,
+        excludeLargeMedia: Boolean(excludeLargeMedia),
+        totalRecords,
+        activeStoresCount: Object.keys(compactStores).length,
+        integrity,
+        counts
+      },
+      ...categorizedData
+    };
+
+    const jsonString = JSON.stringify(payloadObj);
+    const jsonBytes = new TextEncoder().encode(jsonString);
+    const uncompressedSizeBytes = jsonBytes.length;
+
+    let finalBytes = jsonBytes;
+    let usedGzip = false;
+    if (compressGzip && supportsGzip()) {
+      emit(82, 'Mengompresi backup dengan Gzip...');
+      finalBytes = await gzipBytes(jsonBytes);
+      usedGzip = isGzipBytes(finalBytes);
+    }
+
+    const finalSizeBytes = finalBytes.length;
+    const metaRecord = {
+      id: global.MQDB.uid('bkp_json'),
+      userId: userId || 'ALL_PROFILES',
+      exportedAt: now,
+      backupFormat: usedGzip ? 'json.gz' : 'json',
+      backupType: BACKUP_TYPE_STRUCTURED,
+      encrypted: false,
+      compressed: usedGzip,
+      excludeLargeMedia: Boolean(excludeLargeMedia),
+      excludedStaticCatalogs: true,
+      exportSizeBytes: finalSizeBytes,
+      jsonSizeBytes: uncompressedSizeBytes,
+      schemaVersion: global.MQDB.DB_VERSION,
+      integrityAlgorithm: integrity.algorithm,
+      integrityChecksum: integrity.checksum,
+      integrityStatus: 'verified',
+      status: 'success',
+      totalRecords,
+      totalUsers: counts.Users || 0,
+      totalTopics: counts.Topics || 0,
+      totalVocabulary: counts.Vocabulary || 0,
+      totalSessions: counts.LearningSessions || 0
+    };
+    await global.MQDB.put('BackupMetadata', metaRecord);
+    emit(100, 'Export JSON Backup selesai.');
+
+    return {
+      backupType: BACKUP_TYPE_STRUCTURED,
+      usedGzip,
+      fileBytes: finalBytes,
+      fileSizeBytes: finalSizeBytes,
+      jsonString,
+      uncompressedSizeBytes,
+      integrity,
+      totalRecords,
+      counts,
+      payload: payloadObj,
+      metaRecord
+    };
+  }
+
+  async function buildBackupPackage({
+    userId = null,
+    encryptPassword = '',
+    excludeLargeMedia = false,
+    includeStaticCatalogs = false,
+    onProgress = null
+  } = {}) {
+    const emit = (pct, msg) => { if (typeof onProgress === 'function') onProgress(pct, msg); };
+    emit(10, 'Membaca object stores dalam 1 transaksi konsisten...');
+    const targetStores = _getUserStoreNames(includeStaticCatalogs, false);
+    const allStores = await global.MQDB.exportStores(targetStores);
+    const now = global.MQDB.getNowISO();
+
+    emit(38, 'Menyaring & mengoptimalkan payload database...');
+    const { compactStores, counts, totalRecords } = _sanitizeAndOptimizeStores(allStores, {
+      excludeLargeMedia,
+      includeBackupMetadata: true
+    });
+
+    emit(55, 'Menghitung checksum integritas database...');
+    const integrity = await computeIntegrityChecksum(_canonicalizeStoresJson(compactStores));
+
+    const summary = {
+      backupType: 'mandarin-db-backup',
+      schemaVersion: global.MQDB.DB_VERSION,
+      appVersion: APP_VERSION,
       appName: 'Mandarin Quest',
       exportedAt: now,
       encrypted: Boolean(encryptPassword && String(encryptPassword).trim()),
-      counts: {}
+      compression: (function() { try { if (typeof CompressionStream !== 'undefined') { new CompressionStream('deflate-raw'); return 'deflate-raw'; } } catch (e) {} return 'store'; })(),
+      excludedStaticCatalogs: !includeStaticCatalogs,
+      excludeLargeMedia: Boolean(excludeLargeMedia),
+      totalRecords,
+      activeStoresCount: Object.keys(compactStores).length,
+      integrity,
+      counts
     };
-
-    for (const [k, arr] of Object.entries(allStores)) {
-      summary.counts[k] = Array.isArray(arr) ? arr.length : 0;
-    }
 
     const fullPayload = {
       manifest: summary,
-      stores: allStores
+      stores: compactStores
     };
 
     const filesMap = {
-      'manifest.json': JSON.stringify(summary, null, 2),
+      'manifest.json': JSON.stringify(summary),
       'README_BACKUP.txt': [
-        'MANDARIN QUEST — COMPLETE DATABASE BACKUP ARCHIVE',
+        'MANDARIN QUEST — COMPLETE LOGICAL DATABASE BACKUP ARCHIVE',
         `Exported At: ${now}`,
-        `Schema Version: ${global.MQDB.DB_VERSION}`,
-        `Encrypted: ${summary.encrypted ? 'YES (AES-GCM-256)' : 'NO (Structured JSON inside ZIP)'}`,
-        'Use Menu "Import / Export" -> "Import Complete Database" inside Mandarin Quest to restore or merge.'
+        `Schema Version: ${global.MQDB.DB_VERSION} (App v${APP_VERSION})`,
+        `Total Records: ${totalRecords} across ${summary.activeStoresCount} stores`,
+        `Integrity (${integrity.algorithm}): ${integrity.checksum}`,
+        `Compression: ${summary.compression === 'deflate-raw' ? 'DEFLATE (ZIP Method 8)' : 'STORE'}`,
+        `Static Catalogs Excluded: ${summary.excludedStaticCatalogs ? 'YES (auto-reseeded by app)' : 'NO'}`,
+        `Encrypted: ${summary.encrypted ? 'YES (AES-GCM-256 + Deflate + Base64)' : 'NO (Minified JSON inside Compressed ZIP)'}`,
+        'Use Menu "Storage & Backup" -> "Import / Restore" inside Mandarin Quest to validate and restore.'
       ].join('\n')
     };
 
+    const compactFullJson = JSON.stringify(fullPayload);
     if (summary.encrypted) {
-      const encObj = await encryptPayloadAesGcm(JSON.stringify(fullPayload), String(encryptPassword));
-      filesMap['database.encrypted.json'] = JSON.stringify(encObj, null, 2);
+      emit(70, 'Mengenkripsi arsip dengan AES-GCM-256...');
+      const encObj = await encryptPayloadAesGcm(compactFullJson, String(encryptPassword));
+      filesMap['database.encrypted.json'] = JSON.stringify(encObj);
     } else {
-      filesMap['database.json'] = JSON.stringify(fullPayload, null, 2);
+      filesMap['database.json'] = compactFullJson;
     }
 
-    const zipBytes = createZipArchive(filesMap);
+    emit(85, 'Mengemas arsip ZIP (DEFLATE)...');
+    const zipBytes = await createCompressedZipArchive(filesMap);
 
     const jsonPayloadStr = summary.encrypted
-      ? JSON.stringify({ manifest: summary, encryptedData: JSON.parse(filesMap['database.encrypted.json']) }, null, 2)
-      : JSON.stringify(fullPayload, null, 2);
+      ? JSON.stringify({ manifest: summary, encryptedData: JSON.parse(filesMap['database.encrypted.json']) })
+      : compactFullJson;
     const jsonSizeBytes = measureUtf8Bytes(jsonPayloadStr);
     const zipSizeBytes = zipBytes ? zipBytes.length : 0;
 
@@ -4407,17 +5033,27 @@ html.light-theme .mq-bottom-tab.active {
       id: global.MQDB.uid('bkp'),
       userId: userId || 'ALL_PROFILES',
       exportedAt: now,
+      backupFormat: 'zip',
+      backupType: 'mandarin-db-backup',
       encrypted: summary.encrypted,
+      compressed: summary.compression === 'deflate-raw',
       excludeLargeMedia: Boolean(excludeLargeMedia),
+      excludedStaticCatalogs: !includeStaticCatalogs,
       exportSizeBytes: zipSizeBytes,
       jsonSizeBytes,
       schemaVersion: global.MQDB.DB_VERSION,
+      integrityAlgorithm: integrity.algorithm,
+      integrityChecksum: integrity.checksum,
+      integrityStatus: 'verified',
+      status: 'success',
+      totalRecords,
       totalUsers: summary.counts.Users || 0,
       totalTopics: summary.counts.Topics || 0,
       totalVocabulary: summary.counts.Vocabulary || 0,
       totalSessions: summary.counts.LearningSessions || 0
     };
     await global.MQDB.put('BackupMetadata', metaRecord);
+    emit(100, 'Logical Database Backup selesai.');
 
     return {
       zipBytes,
@@ -4425,19 +5061,120 @@ html.light-theme .mq-bottom-tab.active {
       jsonSizeBytes,
       jsonPayload: jsonPayloadStr,
       summary,
+      integrity,
+      totalRecords,
       metaRecord
     };
   }
 
-  async function inspectBackupFile(fileOrBuffer, passwordIfEncrypted = '') {
+  function _flattenStructuredBackupToCanonical(obj) {
+    const stores = {};
+    const validStoreSet = new Set(Object.keys(global.MQDB.STORES));
+    const reservedTopKeys = new Set(['backupType', 'schemaVersion', 'appVersion', 'createdAt', 'metadata']);
+
+    for (const [catKey, catVal] of Object.entries(obj)) {
+      if (reservedTopKeys.has(catKey) || !catVal || typeof catVal !== 'object') continue;
+      if (Array.isArray(catVal) && validStoreSet.has(catKey)) {
+        stores[catKey] = catVal;
+        continue;
+      }
+      for (const [storeName, arr] of Object.entries(catVal)) {
+        if (validStoreSet.has(storeName) && Array.isArray(arr)) {
+          stores[storeName] = arr;
+        }
+      }
+    }
+
+    const meta = obj.metadata || {};
+    return {
+      manifest: {
+        backupType: obj.backupType || BACKUP_TYPE_STRUCTURED,
+        schemaVersion: Number(obj.schemaVersion) || 1,
+        appVersion: obj.appVersion || 'unknown',
+        appName: meta.appName || 'Mandarin Quest',
+        exportedAt: obj.createdAt || meta.exportedAt || '',
+        encrypted: false,
+        excludedStaticCatalogs: meta.excludedStaticCatalogs !== false,
+        excludeLargeMedia: Boolean(meta.excludeLargeMedia),
+        integrity: meta.integrity || null,
+        counts: meta.counts || {}
+      },
+      stores
+    };
+  }
+
+  function migrateBackupPayload(canonicalPayload) {
+    const schemaVer = Number(canonicalPayload?.manifest?.schemaVersion) || 1;
+    const targetVer = global.MQDB.DB_VERSION;
+    if (schemaVer > targetVer) {
+      throw new Error(`Versi schema backup (v${schemaVer}) lebih baru dan tidak kompatibel dengan aplikasi ini (v${targetVer}). Perbarui aplikasi terlebih dahulu.`);
+    }
+
+    const migrationNotes = [];
+    const stores = { ...(canonicalPayload.stores || {}) };
+
+    if (schemaVer < targetVer) {
+      // Non-destructive v1..v14 -> v15 migration
+      if (Array.isArray(stores.Vocabulary)) {
+        let vocabPatched = 0;
+        stores.Vocabulary = stores.Vocabulary.map(v => {
+          if (!v || typeof v !== 'object') return v;
+          const next = { ...v };
+          if (!next.meaning_en && !next.meaning_id && next.meaning) {
+            next.meaning_en = next.meaning;
+            vocabPatched++;
+          }
+          if (!next.meaning && (next.meaning_id || next.meaning_en)) {
+            next.meaning = next.meaning_id || next.meaning_en;
+          }
+          return next;
+        });
+        if (vocabPatched > 0) migrationNotes.push(`${vocabPatched} kosakata legacy dimigrasikan ke format bilingual.`);
+      }
+
+      if (Array.isArray(stores.UserSettings)) {
+        stores.UserSettings = stores.UserSettings.map(s => {
+          if (!s || typeof s !== 'object') return s;
+          return {
+            uiLanguage: 'id',
+            meaningLanguage: 'en',
+            pinyinDisplayMode: 'tone_marks',
+            ...s
+          };
+        });
+        migrationNotes.push('Default preferensi UserSettings v15 dilengkapi tanpa menimpa pengaturan lama.');
+      }
+
+      migrationNotes.push(`Schema otomatis dimigrasikan dari v${schemaVer} ke v${targetVer} secara non-destruktif.`);
+    }
+
+    return {
+      payload: {
+        manifest: {
+          ...canonicalPayload.manifest,
+          originalSchemaVersion: schemaVer,
+          schemaVersion: targetVer
+        },
+        stores
+      },
+      migrationApplied: schemaVer < targetVer ? {
+        fromVersion: schemaVer,
+        toVersion: targetVer,
+        notes: migrationNotes
+      } : null
+    };
+  }
+
+  async function inspectBackupFile(fileOrBuffer, passwordIfEncrypted = '', { onProgress = null } = {}) {
+    const emit = (pct, msg) => { if (typeof onProgress === 'function') onProgress(pct, msg); };
+    emit(10, 'Membaca file backup...');
     let rawBytes;
     if (fileOrBuffer instanceof Uint8Array) {
       rawBytes = fileOrBuffer;
     } else if (fileOrBuffer instanceof ArrayBuffer) {
       rawBytes = new Uint8Array(fileOrBuffer);
     } else if (typeof fileOrBuffer === 'string') {
-      const enc = new TextEncoder();
-      rawBytes = enc.encode(fileOrBuffer);
+      rawBytes = new TextEncoder().encode(fileOrBuffer);
     } else if (fileOrBuffer && typeof fileOrBuffer.arrayBuffer === 'function') {
       const ab = await fileOrBuffer.arrayBuffer();
       rawBytes = new Uint8Array(ab);
@@ -4445,14 +5182,42 @@ html.light-theme .mq-bottom-tab.active {
       throw new Error('File backup tidak dapat dibaca.');
     }
 
+    if (!rawBytes || rawBytes.length === 0) {
+      throw new Error('File backup kosong (0 byte).');
+    }
+
+    const fileSizeBytes = rawBytes.length;
+    let workingBytes = rawBytes;
+    let wasGzip = false;
+    let sourceFormat = 'json';
+
+    // 1) Detect Gzip (.json.gz) via magic bytes 0x1f 0x8b
+    if (isGzipBytes(workingBytes)) {
+      emit(25, 'Mendekompresi file Gzip (.json.gz)...');
+      try {
+        workingBytes = await gunzipBytes(workingBytes);
+        wasGzip = true;
+        sourceFormat = 'json.gz';
+      } catch (e) {
+        throw new Error('File Gzip rusak atau tidak dapat didekompresi: ' + (e.message || e));
+      }
+    }
+
     let parsedPayload = null;
-    // Check PKZIP signature 0x04034b50 ('PK\x03\x04')
-    if (rawBytes.length >= 4 && readU32LE(rawBytes, 0) === 0x04034b50) {
-      const extracted = await extractZipArchive(rawBytes);
+    // 2) Detect PKZIP signature 0x04034b50 ('PK\x03\x04')
+    if (workingBytes.length >= 4 && readU32LE(workingBytes, 0) === 0x04034b50) {
+      sourceFormat = 'zip';
+      emit(35, 'Mengekstrak arsip ZIP...');
+      let extracted;
+      try {
+        extracted = await extractZipArchive(workingBytes);
+      } catch (e) {
+        throw new Error('Arsip ZIP rusak atau tidak valid: ' + (e.message || e));
+      }
       if (extracted['database.encrypted.json']) {
         if (!passwordIfEncrypted) {
           const manifest = extracted['manifest.json'] ? JSON.parse(extracted['manifest.json']) : { encrypted: true };
-          return { requiresPassword: true, manifest };
+          return { requiresPassword: true, manifest, fileSizeBytes, sourceFormat };
         }
         const encObj = JSON.parse(extracted['database.encrypted.json']);
         const decryptedStr = await decryptPayloadAesGcm(encObj, passwordIfEncrypted);
@@ -4463,129 +5228,258 @@ html.light-theme .mq-bottom-tab.active {
         throw new Error('Arsip ZIP tidak berisi database.json atau database.encrypted.json Mandarin Quest.');
       }
     } else {
-      // Plain or encrypted JSON backup file
-      const dec = new TextDecoder('utf-8');
-      const text = dec.decode(rawBytes);
-      const obj = JSON.parse(text);
+      // 3) Plain, Structured, or Encrypted JSON backup file
+      emit(35, 'Memvalidasi struktur JSON...');
+      const text = new TextDecoder('utf-8').decode(workingBytes);
+      let obj;
+      try {
+        obj = JSON.parse(text);
+      } catch (e) {
+        throw new Error('File JSON tidak valid atau korup (gagal parsing JSON).');
+      }
+      if (!obj || typeof obj !== 'object') {
+        throw new Error('Isi file JSON tidak valid.');
+      }
       if (obj.encryptedData) {
         if (!passwordIfEncrypted) {
-          return { requiresPassword: true, manifest: obj.manifest || { encrypted: true } };
+          return { requiresPassword: true, manifest: obj.manifest || { encrypted: true }, fileSizeBytes, sourceFormat };
         }
         const decryptedStr = await decryptPayloadAesGcm(obj.encryptedData, passwordIfEncrypted);
         parsedPayload = JSON.parse(decryptedStr);
       } else if (obj.cipher === 'AES-GCM-256') {
         if (!passwordIfEncrypted) {
-          return { requiresPassword: true, manifest: { encrypted: true } };
+          return { requiresPassword: true, manifest: { encrypted: true }, fileSizeBytes, sourceFormat };
         }
         const decryptedStr = await decryptPayloadAesGcm(obj, passwordIfEncrypted);
         parsedPayload = JSON.parse(decryptedStr);
+      } else if (obj.backupType === BACKUP_TYPE_STRUCTURED) {
+        parsedPayload = _flattenStructuredBackupToCanonical(obj);
       } else if (obj.manifest && obj.stores) {
         parsedPayload = obj;
       } else {
-        throw new Error('Struktur file backup tidak dikenali.');
+        throw new Error('Struktur file backup tidak dikenali (bukan format Mandarin Quest).');
       }
     }
 
-    if (!parsedPayload || !parsedPayload.manifest || !parsedPayload.stores) {
-      throw new Error('Isi backup tidak valid atau korup.');
+    if (!parsedPayload || !parsedPayload.manifest || !parsedPayload.stores || typeof parsedPayload.stores !== 'object') {
+      throw new Error('Isi backup tidak lengkap atau korup (manifest/stores tidak ditemukan).');
     }
 
-    const schemaVer = Number(parsedPayload.manifest.schemaVersion) || 1;
-    if (schemaVer > global.MQDB.DB_VERSION) {
-      throw new Error(`Versi schema backup (${schemaVer}) lebih baru daripada versi aplikasi ini (${global.MQDB.DB_VERSION}).`);
+    // Verify integrity checksum BEFORE migration if present
+    emit(65, 'Memverifikasi integritas checksum...');
+    let integrityStatus = 'legacy_no_checksum';
+    const expectedIntegrity = parsedPayload.manifest.integrity;
+    if (expectedIntegrity && expectedIntegrity.checksum) {
+      const canonicalStr = _canonicalizeStoresJson(parsedPayload.stores);
+      if (expectedIntegrity.algorithm === 'CRC32') {
+        const actualCrc = crc32(new TextEncoder().encode(canonicalStr)).toString(16).padStart(8, '0');
+        integrityStatus = actualCrc === expectedIntegrity.checksum ? 'verified' : 'mismatch';
+      } else {
+        const computed = await computeIntegrityChecksum(canonicalStr);
+        if (computed.algorithm === expectedIntegrity.algorithm) {
+          integrityStatus = computed.checksum === expectedIntegrity.checksum ? 'verified' : 'mismatch';
+        } else {
+          integrityStatus = 'unverifiable_algo';
+        }
+      }
+      if (integrityStatus === 'mismatch') {
+        throw new Error('Verifikasi integritas gagal: checksum file backup tidak cocok (file mungkin rusak atau telah dimodifikasi).');
+      }
     }
+
+    // Validate schemaVersion & apply non-destructive migration if older
+    emit(80, 'Memeriksa versi schema & kompatibilitas...');
+    const { payload: migratedPayload, migrationApplied } = migrateBackupPayload(parsedPayload);
 
     // Recompute actual counts for preview verification
     const counts = {};
+    let totalRecords = 0;
+    let activeStoresCount = 0;
     for (const storeName of Object.keys(global.MQDB.STORES)) {
-      const arr = parsedPayload.stores[storeName];
-      counts[storeName] = Array.isArray(arr) ? arr.length : 0;
+      const arr = migratedPayload.stores[storeName];
+      const len = Array.isArray(arr) ? arr.length : 0;
+      counts[storeName] = len;
+      if (len > 0) {
+        totalRecords += len;
+        activeStoresCount++;
+      }
     }
 
+    const warnings = [];
+    if (totalRecords === 0) {
+      warnings.push('Backup tidak memiliki record data pengguna (0 entri).');
+    }
+    if (!counts.Users) {
+      warnings.push('Backup tidak berisi profil pengguna (Users = 0).');
+    }
+    if (migrationApplied) {
+      warnings.push(`Backup dari Schema v${migrationApplied.fromVersion} akan dimigrasikan otomatis ke v${migrationApplied.toVersion}.`);
+    }
+    if (integrityStatus === 'legacy_no_checksum') {
+      warnings.push('Backup versi lama (belum memiliki checksum SHA-256). Tetap kompatibel untuk dipulihkan.');
+    }
+
+    emit(100, 'Validasi backup selesai.');
     return {
       requiresPassword: false,
-      manifest: { ...parsedPayload.manifest, counts },
-      payload: parsedPayload
+      fileSizeBytes,
+      sourceFormat,
+      wasGzip,
+      backupType: migratedPayload.manifest.backupType || 'mandarin-db-backup',
+      integrityStatus,
+      migrationApplied,
+      totalRecords,
+      activeStoresCount,
+      warnings,
+      manifest: { ...migratedPayload.manifest, counts },
+      payload: migratedPayload
     };
   }
 
-  async function applyDatabaseImport(parsedPayload, mode = 'merge') {
-    if (!parsedPayload || !parsedPayload.stores) {
+  async function applyDatabaseImport(parsedPayload, mode = 'merge', { onProgress = null } = {}) {
+    const emit = (pct, msg) => { if (typeof onProgress === 'function') onProgress(pct, msg); };
+    if (!parsedPayload || !parsedPayload.stores || typeof parsedPayload.stores !== 'object') {
       throw new Error('Data backup kosong atau tidak valid.');
     }
 
-    // Requirement 2.4: Create automatic safety snapshot before Replace
-    let preReplaceSnapshot = null;
-    if (mode === 'replace') {
-      preReplaceSnapshot = await buildBackupPackage({ userId: 'AUTO_PRE_REPLACE' });
-      // Keep snapshot in memory during replace rather than bloating write-only localStorage quota
-      try { localStorage.removeItem('MQ_AUTO_BACKUP_BEFORE_REPLACE'); } catch (e) {}
-      await global.MQDB.clearAllStores();
-    }
-
     const storeNames = Object.keys(global.MQDB.STORES);
-    const stats = { inserted: 0, updated: 0, skipped: 0 };
+    const affectedUserStores = storeNames.filter(s => {
+      const incomingArr = parsedPayload.stores[s];
+      const hasIncoming = Array.isArray(incomingArr) && incomingArr.length > 0;
+      return mode === 'replace'
+        ? (!STATIC_CATALOG_STORES.has(s) || hasIncoming)
+        : hasIncoming;
+    });
 
-    for (const storeName of storeNames) {
-      const incoming = parsedPayload.stores[storeName];
-      if (!Array.isArray(incoming) || incoming.length === 0) continue;
+    // Take atomic in-memory rollback snapshot BEFORE mutating IndexedDB (for BOTH merge and replace)
+    emit(10, 'Membuat snapshot rollback keamanan...');
+    const rollbackSnapshot = await global.MQDB.exportStores(affectedUserStores);
+    try { localStorage.removeItem('MQ_AUTO_BACKUP_BEFORE_REPLACE'); } catch (e) {}
 
-      const kp = global.MQDB.STORES[storeName].keyPath;
-      if (mode === 'replace') {
-        await global.MQDB.putMany(storeName, incoming);
-        stats.inserted += incoming.length;
-      } else {
-        // Merge mode: avoid duplicates without overwriting newer or colliding records
-        const existingList = await global.MQDB.getAll(storeName);
-        const existingByKey = new Map(existingList.map(item => [item[kp], item]));
-
-        // Special username collision check for Users store
-        const existingByUsername = storeName === 'Users'
-          ? new Map(existingList.map(u => [u.username, u]))
-          : null;
-
-        const toWrite = [];
-        for (const record of incoming) {
-          const idVal = record[kp];
-          if (!idVal) continue;
-          if (storeName === 'Users' && existingByUsername.has(record.username)) {
-            const localUser = existingByUsername.get(record.username);
-            if (localUser.id === record.id) {
-              // Merge highest level/streak smoothly
-              const mergedUser = {
-                ...localUser,
-                ...record,
-                highestLevel: Math.max(localUser.highestLevel || 1, record.highestLevel || 1),
-                longestStreak: Math.max(localUser.longestStreak || 0, record.longestStreak || 0)
-              };
-              toWrite.push(mergedUser);
-              stats.updated++;
-            } else {
-              stats.skipped++;
-            }
-            continue;
-          }
-
-          if (!existingByKey.has(idVal)) {
-            toWrite.push(record);
-            stats.inserted++;
-          } else {
-            // Preserve existing historical items (sessions, XP transactions, answers), update mutable progress if incoming is newer
-            const existingItem = existingByKey.get(idVal);
-            const incomingTime = record.updatedAt || record.lastReviewedDate || record.timestamp || '';
-            const existingTime = existingItem.updatedAt || existingItem.lastReviewedDate || existingItem.timestamp || '';
-            if (incomingTime && existingTime && incomingTime > existingTime) {
-              toWrite.push(record);
-              stats.updated++;
-            } else {
-              stats.skipped++;
-            }
-          }
-        }
-        if (toWrite.length > 0) {
-          await global.MQDB.putMany(storeName, toWrite);
+    // Build lookup map to rehydrate deduplicated CoupleDiaryMedia blobs seamlessly on restore
+    const incomingDiaryPhotoById = new Map();
+    if (Array.isArray(parsedPayload.stores.CoupleDiaryEntries)) {
+      for (const entry of parsedPayload.stores.CoupleDiaryEntries) {
+        if (entry && entry.id && entry.userPhotoDataUrl) {
+          incomingDiaryPhotoById.set(entry.id, entry.userPhotoDataUrl);
         }
       }
+    }
+
+    const stats = { inserted: 0, updated: 0, skipped: 0 };
+
+    try {
+      if (mode === 'replace') {
+        emit(22, 'Membersihkan data lama untuk mode Replace...');
+        for (const storeName of affectedUserStores) {
+          await global.MQDB.clearStore(storeName);
+        }
+      }
+
+      const storesWithIncoming = storeNames.filter(s => Array.isArray(parsedPayload.stores[s]) && parsedPayload.stores[s].length > 0);
+      const totalSteps = Math.max(1, storesWithIncoming.length);
+
+      for (let idx = 0; idx < storesWithIncoming.length; idx++) {
+        const storeName = storesWithIncoming[idx];
+        let incoming = parsedPayload.stores[storeName];
+        if (!Array.isArray(incoming) || incoming.length === 0) continue;
+
+        const pct = 25 + Math.round(((idx + 1) / totalSteps) * 65);
+        emit(pct, `Memulihkan ${storeName} (${incoming.length} entri)...`);
+
+        // Rehydrate deduplicated CoupleDiaryMedia dataUrl if present
+        if (storeName === 'CoupleDiaryMedia') {
+          incoming = incoming.map(item => {
+            if (item && item._dedupedFromDiaryEntryId) {
+              const copy = { ...item };
+              if (!copy.dataUrl && incomingDiaryPhotoById.has(copy._dedupedFromDiaryEntryId)) {
+                copy.dataUrl = incomingDiaryPhotoById.get(copy._dedupedFromDiaryEntryId);
+              }
+              delete copy._dedupedFromDiaryEntryId;
+              return copy;
+            }
+            return item;
+          });
+        }
+
+        const kp = global.MQDB.STORES[storeName].keyPath;
+        if (mode === 'replace') {
+          await global.MQDB.putManyChunked(storeName, incoming, 500);
+          stats.inserted += incoming.length;
+        } else {
+          // Merge mode: avoid duplicates without overwriting newer or colliding records
+          const existingList = await global.MQDB.getAll(storeName);
+          const existingByKey = new Map(existingList.map(item => [item[kp], item]));
+          const existingByUsername = storeName === 'Users'
+            ? new Map(existingList.map(u => [u.username, u]))
+            : null;
+
+          const toWrite = [];
+          for (const record of incoming) {
+            if (!record || typeof record !== 'object') continue;
+            const idVal = record[kp];
+            if (!idVal) continue;
+            if (storeName === 'Users' && existingByUsername.has(record.username)) {
+              const localUser = existingByUsername.get(record.username);
+              if (localUser.id === record.id) {
+                const mergedUser = {
+                  ...localUser,
+                  ...record,
+                  highestLevel: Math.max(localUser.highestLevel || 1, record.highestLevel || 1),
+                  longestStreak: Math.max(localUser.longestStreak || 0, record.longestStreak || 0)
+                };
+                toWrite.push(mergedUser);
+                stats.updated++;
+              } else {
+                stats.skipped++;
+              }
+              continue;
+            }
+
+            if (!existingByKey.has(idVal)) {
+              toWrite.push(record);
+              stats.inserted++;
+            } else {
+              const existingItem = existingByKey.get(idVal);
+              const incomingTime = record.updatedAt || record.lastReviewedDate || record.timestamp || '';
+              const existingTime = existingItem.updatedAt || existingItem.lastReviewedDate || existingItem.timestamp || '';
+              if (incomingTime && existingTime && incomingTime > existingTime) {
+                toWrite.push(record);
+                stats.updated++;
+              } else {
+                stats.skipped++;
+              }
+            }
+          }
+          if (toWrite.length > 0) {
+            await global.MQDB.putManyChunked(storeName, toWrite, 500);
+          }
+        }
+      }
+    } catch (importErr) {
+      // Automatic rollback to pre-import snapshot so database is never left half-updated
+      emit(90, 'Terjadi kesalahan — menjalankan rollback otomatis...');
+      let rollbackOk = true;
+      try {
+        for (const storeName of affectedUserStores) {
+          await global.MQDB.clearStore(storeName);
+          const prevRecords = rollbackSnapshot[storeName];
+          if (Array.isArray(prevRecords) && prevRecords.length > 0) {
+            await global.MQDB.putManyChunked(storeName, prevRecords, 500);
+          }
+        }
+      } catch (rbErr) {
+        rollbackOk = false;
+        console.error('[MQBackup] Rollback error:', rbErr);
+      }
+      const wrapped = new Error(
+        rollbackOk
+          ? `Import gagal dan database otomatis dikembalikan ke kondisi semula (rollback berhasil): ${importErr.message || importErr}`
+          : `Import gagal dan rollback parsial mengalami kendala: ${importErr.message || importErr}`
+      );
+      wrapped.rolledBack = rollbackOk;
+      wrapped.cause = importErr;
+      throw wrapped;
     }
 
     // Record import metadata
@@ -4593,13 +5487,166 @@ html.light-theme .mq-bottom-tab.active {
       id: global.MQDB.uid('bkp_imp'),
       userId: 'IMPORT_' + mode.toUpperCase(),
       exportedAt: global.MQDB.getNowISO(),
+      backupFormat: 'restore_' + mode,
       encrypted: false,
       schemaVersion: global.MQDB.DB_VERSION,
       importMode: mode,
+      status: 'restored',
       stats
     });
+    if (typeof global.MQDB.flushMemoryFallback === 'function') {
+      global.MQDB.flushMemoryFallback();
+    }
+    emit(100, 'Restore database selesai.');
 
-    return { mode, stats, hasAutoPreReplaceBackup: Boolean(preReplaceSnapshot) };
+    return { mode, stats, hasAutoPreReplaceBackup: true, rollbackProtected: true };
+  }
+
+  async function inspectReclaimableCache() {
+    const todayStr = global.MQDB.getTodayStr ? global.MQDB.getTodayStr() : new Date().toISOString().slice(0, 10);
+    const staleLocalStorageKeys = [];
+    let staleLocalStorageBytes = 0;
+
+    try {
+      if (typeof localStorage !== 'undefined') {
+        for (let i = 0; i < localStorage.length; i++) {
+          const k = localStorage.key(i);
+          if (!k) continue;
+          const isStaleMigration =
+            k.startsWith('MQ_V8_MIGRATION_BACKUP_') ||
+            k.startsWith('MQ_V10_GRAND_CONQUEST_BACKUP_') ||
+            k === 'MQ_PRE_MIGRATION_BACKUP_V7' ||
+            k === 'MQ_AUTO_BACKUP_BEFORE_REPLACE' ||
+            k === 'MQ_ACTIVE_SESSION_CHECKPOINT' ||
+            k === 'MQ_CONQUEST_BATTLE_CHECKPOINT';
+          const isOldDailyPetKey = k.startsWith('MQ_PET_DAILY_BONUS_XP_') && !k.endsWith('_' + todayStr);
+          if (isStaleMigration || isOldDailyPetKey) {
+            const v = localStorage.getItem(k) || '';
+            staleLocalStorageKeys.push(k);
+            staleLocalStorageBytes += measureUtf8Bytes(k) + measureUtf8Bytes(v);
+          }
+        }
+      }
+    } catch (e) {}
+
+    const cacheStores = await global.MQDB.exportStores([
+      'BackupMetadata', 'CoupleDiaryEntries', 'CoupleDiaryMedia', 'GeneratedEnemyInstances'
+    ]);
+
+    const allBkpMeta = cacheStores.BackupMetadata || [];
+    const excessBackupMetaCount = Math.max(0, allBkpMeta.length - 20);
+    let excessBackupMetaBytes = 0;
+    if (excessBackupMetaCount > 0) {
+      const sorted = [...allBkpMeta].sort((a, b) => (b.exportedAt || '').localeCompare(a.exportedAt || ''));
+      for (const oldRec of sorted.slice(20)) {
+        excessBackupMetaBytes += measureUtf8Bytes(JSON.stringify(oldRec));
+      }
+    }
+
+    let svgSnapshotCount = 0;
+    let svgSnapshotBytes = 0;
+    const diaryPhotoById = new Map();
+    for (const entry of (cacheStores.CoupleDiaryEntries || [])) {
+      if (entry && entry.id && entry.userPhotoDataUrl) {
+        diaryPhotoById.set(entry.id, entry.userPhotoDataUrl);
+      }
+      if (entry && typeof entry.snapshotDataUrl === 'string' && entry.snapshotDataUrl.startsWith('data:image/svg+xml')) {
+        svgSnapshotCount++;
+        svgSnapshotBytes += measureUtf8Bytes(entry.snapshotDataUrl);
+      }
+    }
+
+    let dupMediaCount = 0;
+    let dupMediaBytes = 0;
+    for (const m of (cacheStores.CoupleDiaryMedia || [])) {
+      if (m && m.memoryId && m.dataUrl && diaryPhotoById.get(m.memoryId) === m.dataUrl) {
+        dupMediaCount++;
+        dupMediaBytes += measureUtf8Bytes(m.dataUrl);
+      }
+    }
+
+    const genEnemies = cacheStores.GeneratedEnemyInstances || [];
+    const genEnemyCount = genEnemies.length;
+    const genEnemyBytes = genEnemyCount > 0 ? measureUtf8Bytes(JSON.stringify(genEnemies)) : 0;
+
+    const totalReclaimableBytes =
+      staleLocalStorageBytes + excessBackupMetaBytes + svgSnapshotBytes + dupMediaBytes + genEnemyBytes;
+    const totalReclaimableItems =
+      staleLocalStorageKeys.length + excessBackupMetaCount + svgSnapshotCount + dupMediaCount + genEnemyCount;
+
+    return {
+      totalReclaimableBytes,
+      totalReclaimableItems,
+      staleLocalStorageKeys,
+      staleLocalStorageBytes,
+      excessBackupMetaCount,
+      excessBackupMetaBytes,
+      svgSnapshotCount,
+      svgSnapshotBytes,
+      dupMediaCount,
+      dupMediaBytes,
+      genEnemyCount,
+      genEnemyBytes
+    };
+  }
+
+  async function cleanupSafeCache({ onProgress = null } = {}) {
+    const emit = (pct, msg) => { if (typeof onProgress === 'function') onProgress(pct, msg); };
+    emit(15, 'Memindai cache sementara yang aman dibersihkan...');
+    const plan = await inspectReclaimableCache();
+
+    // 1. Remove stale localStorage migration dumps & old daily pet XP keys
+    emit(35, 'Membersihkan kunci localStorage sementara...');
+    let removedLsKeys = 0;
+    for (const k of plan.staleLocalStorageKeys) {
+      try {
+        localStorage.removeItem(k);
+        removedLsKeys++;
+      } catch (e) {}
+    }
+
+    // 2. Trim excess BackupMetadata (>20)
+    emit(55, 'Merapikan riwayat BackupMetadata lama...');
+    if (plan.excessBackupMetaCount > 0) {
+      const allMeta = await global.MQDB.getAll('BackupMetadata');
+      const sorted = [...allMeta].sort((a, b) => (b.exportedAt || '').localeCompare(a.exportedAt || ''));
+      for (const oldRec of sorted.slice(20)) {
+        if (oldRec && oldRec.id) await global.MQDB.remove('BackupMetadata', oldRec.id);
+      }
+    }
+
+    // 3. Clear regeneratable SVG snapshots from CoupleDiaryEntries (preserves all text & userPhotoDataUrl)
+    emit(72, 'Membersihkan cache SVG snapshot yang dapat dibuat ulang...');
+    if (plan.svgSnapshotCount > 0) {
+      const entries = await global.MQDB.getAll('CoupleDiaryEntries');
+      const updated = [];
+      for (const entry of entries) {
+        if (entry && typeof entry.snapshotDataUrl === 'string' && entry.snapshotDataUrl.startsWith('data:image/svg+xml')) {
+          updated.push({ ...entry, snapshotDataUrl: null });
+        }
+      }
+      if (updated.length > 0) await global.MQDB.putManyChunked('CoupleDiaryEntries', updated, 200);
+    }
+
+    // 4. Clear ephemeral GeneratedEnemyInstances
+    emit(88, 'Membersihkan cache musuh temporer...');
+    if (plan.genEnemyCount > 0) {
+      await global.MQDB.clearStore('GeneratedEnemyInstances');
+    }
+
+    if (typeof global.MQDB.flushMemoryFallback === 'function') {
+      global.MQDB.flushMemoryFallback();
+    }
+    emit(100, 'Pembersihan cache selesai.');
+
+    return {
+      reclaimedBytes: plan.staleLocalStorageBytes + plan.excessBackupMetaBytes + plan.svgSnapshotBytes + plan.genEnemyBytes,
+      removedLocalStorageKeys: removedLsKeys,
+      trimmedBackupMetadata: plan.excessBackupMetaCount,
+      strippedSvgSnapshots: plan.svgSnapshotCount,
+      clearedTempEnemies: plan.genEnemyCount,
+      detectedDuplicateMedia: plan.dupMediaCount
+    };
   }
 
   function measureUtf8Bytes(str) {
@@ -4627,32 +5674,61 @@ html.light-theme .mq-bottom-tab.active {
   }
 
   async function estimateLocalDatabaseSize() {
-    const allStores = await global.MQDB.exportRawStores();
+    const allStores = await global.MQDB.exportStores();
     const storeKeys = Object.keys(allStores || {});
     let totalBytes = 0;
+    let staticCatalogBytes = 0;
+    let userDataBytes = 0;
     let totalRecords = 0;
+    let userRecords = 0;
     let activeStoresCount = 0;
+    let activeUserStoresCount = 0;
     let largeMediaBytes = 0;
     const perStore = [];
+
+    const diaryPhotoById = new Map();
+    if (Array.isArray(allStores.CoupleDiaryEntries)) {
+      for (const entry of allStores.CoupleDiaryEntries) {
+        if (entry && entry.id && entry.userPhotoDataUrl) {
+          diaryPhotoById.set(entry.id, entry.userPhotoDataUrl);
+        }
+      }
+    }
 
     for (const storeName of storeKeys) {
       const arr = Array.isArray(allStores[storeName]) ? allStores[storeName] : [];
       const count = arr.length;
       const serialized = JSON.stringify(arr);
       const bytes = measureUtf8Bytes(serialized);
+      const isStatic = STATIC_CATALOG_STORES.has(storeName);
+
       totalBytes += bytes;
       totalRecords += count;
+      if (isStatic) {
+        staticCatalogBytes += bytes;
+      } else {
+        userDataBytes += bytes;
+        userRecords += count;
+        if (count > 0) activeUserStoresCount += 1;
+      }
+
       if (count > 0) {
         activeStoresCount += 1;
-        perStore.push({ storeName, count, bytes });
+        perStore.push({ storeName, count, bytes, isStatic });
       }
 
       if (storeName === 'CoupleDiaryMedia') {
-        largeMediaBytes += bytes;
+        for (const item of arr) {
+          if (item && item.dataUrl && diaryPhotoById.get(item.memoryId) !== item.dataUrl) {
+            largeMediaBytes += measureUtf8Bytes(item.dataUrl);
+          }
+        }
       } else if (storeName === 'CoupleDiaryEntries') {
         for (const entry of arr) {
           if (entry && entry.userPhotoDataUrl) largeMediaBytes += measureUtf8Bytes(entry.userPhotoDataUrl);
-          if (entry && entry.snapshotDataUrl) largeMediaBytes += measureUtf8Bytes(entry.snapshotDataUrl);
+          if (entry && entry.snapshotDataUrl && !String(entry.snapshotDataUrl).startsWith('data:image/svg+xml')) {
+            largeMediaBytes += measureUtf8Bytes(entry.snapshotDataUrl);
+          }
         }
       } else if (storeName === 'CompanionProfiles') {
         for (const prof of arr) {
@@ -4662,31 +5738,51 @@ html.light-theme .mq-bottom-tab.active {
     }
 
     perStore.sort((a, b) => b.bytes - a.bytes);
-    const liteExportBytes = Math.max(0, totalBytes - largeMediaBytes);
+    const userTextBytes = Math.max(0, userDataBytes - largeMediaBytes);
+    const liteExportBytes = userTextBytes;
+    const hasDeflate = typeof CompressionStream !== 'undefined';
+    const estimatedZipBytes = hasDeflate
+      ? Math.round(userTextBytes * 0.22 + largeMediaBytes * 0.78) + 1024
+      : userDataBytes + 1024;
+    const estimatedLiteZipBytes = hasDeflate
+      ? Math.round(userTextBytes * 0.22) + 1024
+      : userTextBytes + 1024;
 
-    let browserUsageBytes = null;
-    let browserQuotaBytes = null;
-    try {
-      if (global.navigator && global.navigator.storage && typeof global.navigator.storage.estimate === 'function') {
-        const est = await global.navigator.storage.estimate();
-        if (est && typeof est.usage === 'number') browserUsageBytes = est.usage;
-        if (est && typeof est.quota === 'number') browserQuotaBytes = est.quota;
-      }
-    } catch (e) {}
+    const quotaInfo = await global.MQDB.getStorageQuotaInfo();
+    const cacheInfo = await inspectReclaimableCache();
 
     return {
       totalBytes,
       totalMB: totalBytes / (1024 * 1024),
+      staticCatalogBytes,
+      staticCatalogMB: staticCatalogBytes / (1024 * 1024),
+      userDataBytes,
+      userDataMB: userDataBytes / (1024 * 1024),
+      exactUserJsonBytes: userDataBytes,
+      estimatedZipBytes,
+      estimatedZipMB: estimatedZipBytes / (1024 * 1024),
+      estimatedLiteZipBytes,
+      estimatedLiteZipMB: estimatedLiteZipBytes / (1024 * 1024),
       liteExportBytes,
       liteExportMB: liteExportBytes / (1024 * 1024),
       largeMediaBytes,
       largeMediaMB: largeMediaBytes / (1024 * 1024),
+      reclaimableCacheBytes: cacheInfo.totalReclaimableBytes,
+      reclaimableCacheItems: cacheInfo.totalReclaimableItems,
+      localStorageBytes: quotaInfo.localStorageBytes,
+      localStorageKeys: quotaInfo.localStorageKeys,
       totalRecords,
+      userRecords,
       activeStoresCount,
+      activeUserStoresCount,
       totalStoresCount: storeKeys.length,
-      topStores: perStore.slice(0, 4),
-      browserUsageBytes,
-      browserQuotaBytes,
+      staticStoresCount: STATIC_CATALOG_STORES.size,
+      topStores: perStore.slice(0, 5),
+      browserUsageBytes: quotaInfo.usageBytes,
+      browserQuotaBytes: quotaInfo.quotaBytes,
+      quotaRatioPct: quotaInfo.ratioPct,
+      isNearFullQuota: quotaInfo.isNearFull,
+      isCriticalQuota: quotaInfo.isCritical,
       computedAt: global.MQDB.getNowISO()
     };
   }
@@ -4699,13 +5795,29 @@ html.light-theme .mq-bottom-tab.active {
   }
 
   global.MQBackup = {
+    APP_VERSION,
+    BACKUP_TYPE_STRUCTURED,
+    STATIC_CATALOG_STORES,
+    STRUCTURED_STORE_CATEGORIES,
+    supportsGzip,
+    isGzipBytes,
+    gzipBytes,
+    gunzipBytes,
+    computeIntegrityChecksum,
     createZipArchive,
+    createCompressedZipArchive,
     extractZipArchive,
+    deflateRawBytes,
+    inflateRawBytes,
     encryptPayloadAesGcm,
     decryptPayloadAesGcm,
+    exportStructuredJsonBackup,
     buildBackupPackage,
+    migrateBackupPayload,
     inspectBackupFile,
     applyDatabaseImport,
+    inspectReclaimableCache,
+    cleanupSafeCache,
     getLastBackupMetadata,
     estimateLocalDatabaseSize,
     formatBytesMB
@@ -21422,7 +22534,7 @@ html.light-theme .mq-bottom-tab.active {
       { id: 'bounty_hunt', icon: '🎯', label: '9H. Bounty Hunt & Elite Arena' },
       { id: 'endless_arena', icon: '🔥', label: '9I. Endless Arena & Training' },
       { id: 'conquest_records', icon: '📜', label: '9J. Conquest Records & Map' },
-      { id: 'backup', icon: '💾', label: '10. Import / Export' },
+      { id: 'backup', icon: '💾', label: '10. Storage & Backup' },
       { id: 'translation_manager', icon: '🌐', label: '10B. Missing Translation Manager' },
       { id: 'settings', icon: '⚙️', label: '11. Account & Settings' }
     ];
@@ -26391,107 +27503,167 @@ html.light-theme .mq-bottom-tab.active {
   // VIEW 10: IMPORT / EXPORT & COMPLETE DATABASE BACKUP (Requirement 2.4 & 4.4)
   // ============================================================================
   async function renderBackupAndMigrationView(container) {
-    const userId = STATE.currentUser.id;
     const lastBackup = await global.MQBackup.getLastBackupMetadata();
     const dbStats = await global.MQBackup.estimateLocalDatabaseSize();
     STATE.lastBackupSizeStats = dbStats;
     const fmtMB = global.MQBackup.formatBytesMB;
-    const quotaRatioPct = (dbStats.browserUsageBytes !== null && dbStats.browserQuotaBytes && dbStats.browserQuotaBytes > 0)
-      ? Math.min(100, Math.round((dbStats.browserUsageBytes / dbStats.browserQuotaBytes) * 1000) / 10)
-      : null;
+    const quotaRatioPct = dbStats.quotaRatioPct;
+    const hasGzip = global.MQBackup.supportsGzip();
+
+    const lastBkpFormat = lastBackup
+      ? (lastBackup.backupFormat === 'json.gz' ? 'JSON Gzip (.json.gz)'
+        : lastBackup.backupFormat === 'json' ? 'Structured JSON (.json)'
+        : lastBackup.encrypted ? 'DB ZIP Terenkripsi (AES-GCM)'
+        : lastBackup.importMode ? `Restore (${String(lastBackup.importMode).toUpperCase()})`
+        : 'DB ZIP (DEFLATE)')
+      : '';
 
     container.innerHTML = `
       <div class="space-y-6">
-        <div>
-          <h2 class="text-xl font-extrabold">💾 Import / Export Kosakata & Complete Database Backup</h2>
-          <p class="text-xs text-slate-400">
-            Pindahkan seluruh database (${dbStats.totalStoresCount} tabel termasuk profil, SRS, Study Plan, Course, dan XP ledger) antar-perangkat melalui arsip ZIP atau enkripsi AES-GCM-256, atau impor ratusan kosakata via CSV/Excel.
-          </p>
+        <div class="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <h2 class="text-xl font-extrabold">💾 Storage &amp; Backup Manager</h2>
+            <p class="text-xs text-slate-400">
+              Kelola efisiensi penyimpanan IndexedDB (${dbStats.totalStoresCount} tabel), ekspor/impor JSON terstruktur (.json / .json.gz), Logical Database Backup (.zip + AES-GCM-256), validasi integritas SHA-256, dan pembersihan cache aman.
+            </p>
+          </div>
+          <div class="flex items-center gap-2">
+            <span class="text-[11px] px-2.5 py-1 rounded-full bg-slate-800 border border-slate-700 text-slate-200 font-mono">Schema v${global.MQDB.DB_VERSION}</span>
+            <button type="button" onclick="MQApp.refreshBackupSizeStats()" class="text-xs px-3 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-200 border border-slate-700">🔄 Hitung Ulang</button>
+          </div>
+        </div>
+
+        <!-- Live Operation Progress Bar -->
+        <div id="bkp-progress-box" class="hidden p-3.5 rounded-xl bg-slate-900 border border-cyan-500/50 space-y-2 text-xs">
+          <div class="flex items-center justify-between">
+            <span id="bkp-progress-label" class="font-semibold text-cyan-200">Memproses...</span>
+            <span id="bkp-progress-pct" class="font-mono text-cyan-300">0%</span>
+          </div>
+          <div class="w-full h-2 rounded-full bg-slate-800 overflow-hidden">
+            <div id="bkp-progress-bar" class="h-full rounded-full bg-gradient-to-r from-cyan-400 to-emerald-400 transition-all duration-150" style="width: 0%"></div>
+          </div>
+        </div>
+
+        ${dbStats.isNearFullQuota ? `
+          <div class="p-3.5 rounded-xl bg-rose-500/15 border border-rose-500/50 text-xs text-rose-200 flex flex-wrap items-center justify-between gap-2">
+            <div>⚠️ <strong>Penyimpanan Browser Hampir Penuh (${quotaRatioPct}% terpakai)!</strong> Segera buat backup JSON/ZIP dan bersihkan cache sementara agar progres belajar tetap aman.</div>
+          </div>
+        ` : ''}
+
+        <!-- Storage Health & Status Overview -->
+        <div id="bkp-local-db-size-card" class="mq-card p-5 bg-gradient-to-br from-slate-900 via-slate-900 to-cyan-950/35 border-cyan-500/35 space-y-4">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="font-bold text-sm uppercase tracking-wider text-cyan-300 flex items-center gap-2"><span>💽</span><span>Status Penyimpanan &amp; Integritas Backup</span></h3>
+            <span class="text-[11px] px-2.5 py-0.5 rounded-full ${global.MQDB.isPersistent() ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/40' : 'bg-slate-800 text-slate-300 border border-slate-700'}">
+              ${global.MQDB.isPersistent() ? '🛡️ Persistent Storage Aktif' : '📦 IndexedDB Lokal Standar'}
+            </span>
+          </div>
+
+          <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 text-xs">
+            <div class="p-3 rounded-xl bg-slate-950/90 border border-slate-800">
+              <div class="text-[10px] uppercase tracking-wider text-cyan-300">Data Pengguna (Terukur)</div>
+              <div id="bkp-db-user-mb" class="text-lg font-extrabold text-white font-mono mt-0.5">${fmtMB(dbStats.userDataBytes)}</div>
+              <div class="text-[10px] text-slate-400 mt-0.5">${dbStats.userRecords.toLocaleString('id-ID')} entri · ${dbStats.activeUserStoresCount} tabel aktif</div>
+            </div>
+            <div class="p-3 rounded-xl bg-slate-950/90 border border-slate-800">
+              <div class="text-[10px] uppercase tracking-wider text-slate-400">Katalog Statis (Dikecualikan)</div>
+              <div id="bkp-db-total-mb" class="text-lg font-extrabold text-slate-300 font-mono mt-0.5">${fmtMB(dbStats.staticCatalogBytes)}</div>
+              <div class="text-[10px] text-slate-400 mt-0.5">${dbStats.staticStoresCount} tabel statis · Total DB ${fmtMB(dbStats.totalBytes)}</div>
+            </div>
+            <div class="p-3 rounded-xl bg-slate-950/90 border border-amber-500/30">
+              <div class="text-[10px] uppercase tracking-wider text-amber-300">Ukuran Backup Terkompresi</div>
+              <div id="bkp-export-est-mb" class="text-lg font-extrabold text-amber-300 font-mono mt-0.5">~${fmtMB(dbStats.estimatedZipBytes)}</div>
+              <div id="bkp-export-est-note" class="text-[10px] text-slate-400 mt-0.5">
+                JSON mentah: ${fmtMB(dbStats.exactUserJsonBytes)}${dbStats.largeMediaBytes > 0 ? ` · Media: ${fmtMB(dbStats.largeMediaBytes)}` : ''}
+              </div>
+            </div>
+            <div class="p-3 rounded-xl bg-slate-950/90 border border-emerald-500/30">
+              <div class="text-[10px] uppercase tracking-wider text-emerald-300">Cache Sementara &amp; LocalStorage</div>
+              <div class="text-lg font-extrabold text-emerald-300 font-mono mt-0.5">${fmtMB(dbStats.reclaimableCacheBytes)}</div>
+              <div class="text-[10px] text-slate-400 mt-0.5">${dbStats.reclaimableCacheItems} item aman dibersihkan · LS ${fmtMB(dbStats.localStorageBytes)}</div>
+            </div>
+          </div>
+
+          <div class="flex flex-wrap items-center justify-between gap-3 p-3 rounded-xl bg-slate-950/80 border border-slate-800 text-xs">
+            <div class="space-y-0.5 text-slate-300">
+              <div><strong>Backup Terakhir:</strong> ${lastBackup
+                ? `${esc((lastBackup.exportedAt || '').slice(0, 19).replace('T', ' '))} · <span class="text-amber-300">${esc(lastBkpFormat)}</span>${lastBackup.exportSizeBytes ? ` · <span class="font-mono">${fmtMB(lastBackup.exportSizeBytes)}</span>` : ''}${lastBackup.totalRecords ? ` · ${lastBackup.totalRecords.toLocaleString('id-ID')} data` : ''}`
+                : 'Belum pernah melakukan backup'}</div>
+              <div><strong>Status Integritas:</strong> ${lastBackup && lastBackup.integrityChecksum
+                ? `<span class="text-emerald-300">✓ Terverifikasi (${esc(lastBackup.integrityAlgorithm || 'SHA-256')} · ${esc(String(lastBackup.integrityChecksum).slice(0, 12))}…)</span>`
+                : '<span class="text-slate-400">Menunggu backup pertama dengan checksum SHA-256</span>'}</div>
+            </div>
+            <button type="button" onclick="MQApp.handleCleanupSafeCache()" class="mq-btn mq-btn-secondary text-xs whitespace-nowrap" ${dbStats.reclaimableCacheItems === 0 ? '' : ''}>
+              🧹 Hapus Cache Sementara (${fmtMB(dbStats.reclaimableCacheBytes)})
+            </button>
+          </div>
+
+          ${dbStats.topStores.length > 0 ? `
+            <div class="flex flex-wrap items-center gap-1.5 text-[10px]">
+              <span class="text-slate-400 font-semibold">Tabel terbesar:</span>
+              ${dbStats.topStores.map(st => `<span class="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-slate-200 font-mono">${esc(st.storeName)}${st.isStatic ? ' [statis]' : ''}: <strong class="text-cyan-300">${fmtMB(st.bytes)}</strong> (${st.count})</span>`).join('')}
+            </div>
+          ` : ''}
+
+          ${dbStats.browserUsageBytes !== null && dbStats.browserQuotaBytes ? `
+            <div class="pt-1 border-t border-slate-800/80 space-y-1">
+              <div class="flex items-center justify-between text-[10px] text-slate-400">
+                <span>Kuota Penyimpanan Browser (Origin Usage / Kuota)</span>
+                <span class="font-mono text-slate-200">${fmtMB(dbStats.browserUsageBytes, { includeKBWhenSmall: false })} / ${fmtMB(dbStats.browserQuotaBytes, { includeKBWhenSmall: false })} (${quotaRatioPct}%)</span>
+              </div>
+              <div class="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                <div class="h-full rounded-full ${quotaRatioPct >= 80 ? 'bg-rose-500' : (quotaRatioPct >= 50 ? 'bg-amber-400' : 'bg-cyan-400')}" style="width: ${Math.max(1, quotaRatioPct)}%"></div>
+              </div>
+            </div>
+          ` : ''}
         </div>
 
         <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
-          <!-- Complete Database Export & Import (Requirement 2.4) -->
-          <div class="mq-card p-5 space-y-4 border-amber-500/30">
-            <div class="flex items-center justify-between">
-              <h3 class="font-bold text-base flex items-center gap-2"><span>📦</span><span>Complete Database Backup & Migration</span></h3>
-              <span class="text-[11px] px-2.5 py-0.5 rounded-full bg-slate-800 text-slate-300">Schema v${global.MQDB.DB_VERSION}</span>
-            </div>
-
-            <!-- Local DB Size & Export Size Estimator -->
-            <div id="bkp-local-db-size-card" class="p-3.5 rounded-xl bg-gradient-to-br from-slate-900 via-slate-900 to-cyan-950/40 border border-cyan-500/35 space-y-2.5 text-xs">
-              <div class="flex flex-wrap items-center justify-between gap-2">
-                <div class="font-extrabold text-cyan-300 uppercase tracking-wider text-[11px]">💽 Ukuran Local Database (Save Data)</div>
-                <button type="button" onclick="MQApp.refreshBackupSizeStats()" class="text-[11px] px-2 py-0.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-cyan-200 border border-slate-700">🔄 Hitung Ulang</button>
-              </div>
-              <div class="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                <div class="p-2.5 rounded-lg bg-slate-950/90 border border-slate-800">
-                  <div class="text-[10px] uppercase tracking-wider text-slate-400">Total Data Local DB</div>
-                  <div id="bkp-db-total-mb" class="text-lg font-extrabold text-white font-mono mt-0.5">${fmtMB(dbStats.totalBytes)}</div>
-                  <div class="text-[10px] text-slate-400 mt-0.5">${dbStats.totalRecords.toLocaleString('id-ID')} entri · ${dbStats.activeStoresCount}/${dbStats.totalStoresCount} tabel terisi</div>
-                </div>
-                <div class="p-2.5 rounded-lg bg-slate-950/90 border border-amber-500/30">
-                  <div class="text-[10px] uppercase tracking-wider text-amber-300">Estimasi Ukuran File Ekspor</div>
-                  <div id="bkp-export-est-mb" class="text-lg font-extrabold text-amber-300 font-mono mt-0.5">~${fmtMB(dbStats.totalBytes)}</div>
-                  <div id="bkp-export-est-note" class="text-[10px] text-slate-400 mt-0.5">
-                    ${dbStats.largeMediaBytes > 0
-                      ? `Termasuk ${fmtMB(dbStats.largeMediaBytes)} media foto (bisa dikecualikan di bawah)`
-                      : 'Siap diekspor penuh (.ZIP / .JSON)'}
-                  </div>
-                </div>
-              </div>
-              ${dbStats.topStores.length > 0 ? `
-                <div class="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px]">
-                  <span class="text-slate-400 font-semibold">Tabel terbesar:</span>
-                  ${dbStats.topStores.map(st => `<span class="px-2 py-0.5 rounded-md bg-slate-950 border border-slate-800 text-slate-200 font-mono">${esc(st.storeName)}: <strong class="text-cyan-300">${fmtMB(st.bytes)}</strong> (${st.count})</span>`).join('')}
-                </div>
-              ` : ''}
-              ${dbStats.browserUsageBytes !== null && dbStats.browserQuotaBytes ? `
-                <div class="pt-1 border-t border-slate-800/80 space-y-1">
-                  <div class="flex items-center justify-between text-[10px] text-slate-400">
-                    <span>Penyimpanan Browser (Origin Usage / Kuota)</span>
-                    <span class="font-mono text-slate-200">${fmtMB(dbStats.browserUsageBytes, { includeKBWhenSmall: false })} / ${fmtMB(dbStats.browserQuotaBytes, { includeKBWhenSmall: false })} (${quotaRatioPct}%)</span>
-                  </div>
-                  <div class="w-full h-1.5 rounded-full bg-slate-800 overflow-hidden">
-                    <div class="h-full rounded-full ${quotaRatioPct >= 80 ? 'bg-rose-500' : (quotaRatioPct >= 50 ? 'bg-amber-400' : 'bg-cyan-400')}" style="width: ${Math.max(1, quotaRatioPct)}%"></div>
-                  </div>
-                </div>
-              ` : ''}
-            </div>
-
-            <div class="p-3 rounded-xl bg-slate-900 border border-slate-800 text-xs text-slate-300 space-y-1">
-              <div><strong>Terakhir Backup:</strong> ${lastBackup ? `${esc(lastBackup.exportedAt.slice(0, 19).replace('T', ' '))} (${lastBackup.encrypted ? 'Terenkripsi AES-GCM' : 'ZIP Standar'}${lastBackup.exportSizeBytes ? ` · ${fmtMB(lastBackup.exportSizeBytes)}` : ''})` : 'Belum pernah melakukan backup'}</div>
-              <div><strong>Persistent Storage Browser:</strong> ${global.MQDB.isPersistent() ? 'Aktif (Dilindungi)' : 'Standar IndexedDB Lokal'}</div>
-            </div>
-
-            <div class="space-y-3 pt-1">
-              <div class="text-xs font-bold text-amber-400 uppercase tracking-wider">1. Export Complete Database (ZIP)</div>
-              <div>
-                <label class="block text-xs text-slate-300 mb-1">Password Enkripsi Backup Opsional (AES-GCM 256-bit)</label>
-                <input id="bkp-encrypt-pass" type="password" placeholder="Kosongkan untuk ZIP JSON standar, atau isi untuk enkripsi AES-GCM" class="mq-input text-xs" />
+          <!-- Export JSON Backup & Logical Database Backup -->
+          <div class="mq-card p-5 space-y-5 border-amber-500/30">
+            <div class="space-y-3">
+              <div class="flex items-center justify-between">
+                <h3 class="font-bold text-base flex items-center gap-2"><span>📤</span><span>1. Export JSON Backup &amp; Database Backup</span></h3>
               </div>
               <label class="flex items-center gap-2 text-xs text-amber-200 bg-slate-900/90 border border-slate-800 rounded-xl p-2.5 cursor-pointer">
                 <input id="bkp-exclude-large-media" type="checkbox" onchange="MQApp.updateBackupSizePreview()" class="rounded border-slate-700" />
-                <span>⚡ <strong>Kecualikan Media Foto Besar (Exclude Large Media Blobs)</strong> agar ukuran file backup lebih ringan (seluruh entri Couple Diary, Guild &amp; Pet tetap disimpan 100%)</span>
+                <span>⚡ <strong>Kecualikan Media Foto Besar</strong> agar file backup lebih ringan (seluruh progres belajar, Diary teks, Guild &amp; Pet tetap tersimpan 100%)</span>
               </label>
-              <div class="flex flex-wrap gap-2">
-                <button type="button" onclick="MQApp.handleExportCompleteDatabase('zip')" class="mq-btn mq-btn-gold text-xs flex-1">⬇️ Export Complete Database (.ZIP · <span id="bkp-btn-zip-mb">${fmtMB(dbStats.totalBytes, { includeKBWhenSmall: false })}</span>)</button>
-                <button type="button" onclick="MQApp.handleExportCompleteDatabase('json')" class="mq-btn mq-btn-secondary text-xs">⬇️ Export (.JSON)</button>
+
+              <div class="p-3.5 rounded-xl bg-slate-900/90 border border-cyan-500/30 space-y-2.5">
+                <div class="text-xs font-bold text-cyan-300 uppercase tracking-wider">JSON Backup Terstruktur (Portable · mandarin-app-backup)</div>
+                <p class="text-[11px] text-slate-400">Mengekspor profil, pengaturan, kosakata, SRS, Course, Arcade, Pacemaker, achievement, statistik, diary, guild, dan pets tanpa data statis atau duplikasi, dilengkapi checksum SHA-256.</p>
+                <div class="flex flex-wrap gap-2">
+                  <button type="button" onclick="MQApp.handleExportStructuredJson(false)" class="mq-btn mq-btn-emerald text-xs flex-1">⬇️ Export JSON Backup (.JSON)</button>
+                  <button type="button" onclick="MQApp.handleExportStructuredJson(true)" class="mq-btn mq-btn-secondary text-xs flex-1" ${hasGzip ? '' : 'title="Browser tidak mendukung Gzip, akan fallback ke .json"'}>🗜️ Export JSON Gzip (${hasGzip ? '.JSON.GZ' : 'Fallback .JSON'})</button>
+                </div>
+              </div>
+
+              <div class="p-3.5 rounded-xl bg-slate-900/90 border border-amber-500/30 space-y-2.5">
+                <div class="text-xs font-bold text-amber-400 uppercase tracking-wider">Logical Database Backup (IndexedDB Full Archive .ZIP)</div>
+                <p class="text-[11px] text-slate-400">Snapshot konsisten seluruh object stores pengguna dalam 1 transaksi readonly, mempertahankan seluruh ID &amp; relasi, terkompresi DEFLATE + opsi enkripsi AES-GCM-256.</p>
+                <div>
+                  <label class="block text-xs text-slate-300 mb-1">Password Enkripsi Opsional (AES-GCM 256-bit)</label>
+                  <input id="bkp-encrypt-pass" type="password" placeholder="Kosongkan untuk ZIP standar, atau isi password enkripsi" class="mq-input text-xs" />
+                </div>
+                <button type="button" onclick="MQApp.handleExportCompleteDatabase('zip')" class="mq-btn mq-btn-gold text-xs w-full">📦 Create Database Backup (.ZIP · <span id="bkp-btn-zip-mb">${fmtMB(dbStats.estimatedZipBytes)}</span>)</button>
               </div>
             </div>
 
+            <!-- Import / Restore & Validation -->
             <div class="space-y-3 pt-4 border-t border-slate-800">
-              <div class="text-xs font-bold text-cyan-400 uppercase tracking-wider">2. Import / Restore Complete Database</div>
+              <div class="text-xs font-bold text-cyan-400 uppercase tracking-wider">2. Import JSON / Restore Database Backup</div>
               <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div>
-                  <label class="block text-xs text-slate-300 mb-1">Pilih File Backup (.zip / .json)</label>
-                  <input id="bkp-import-file" type="file" accept=".zip,.json" onchange="MQApp.handleInspectDatabaseBackup(event)" class="mq-input text-xs py-1.5" />
+                  <label class="block text-xs text-slate-300 mb-1">Pilih File Backup (.json / .json.gz / .zip)</label>
+                  <input id="bkp-import-file" type="file" accept=".json,.gz,.zip,application/json,application/gzip,application/zip" onchange="MQApp.handleInspectDatabaseBackup(event)" class="mq-input text-xs py-1.5" />
                 </div>
                 <div>
                   <label class="block text-xs text-slate-300 mb-1">Password Backup (Jika Terenkripsi)</label>
                   <input id="bkp-import-pass" type="password" placeholder="Masukkan jika terenkripsi AES-GCM" class="mq-input text-xs" />
                 </div>
               </div>
-              <button type="button" onclick="MQApp.reInspectBackupWithPassword()" class="mq-btn mq-btn-secondary text-xs w-full">🔍 Validasi & Tampilkan Ringkasan Isi Backup</button>
+              <button type="button" onclick="MQApp.reInspectBackupWithPassword()" class="mq-btn mq-btn-secondary text-xs w-full">🔍 Validasi Backup &amp; Periksa Integritas</button>
 
               <div id="bkp-inspect-preview-box">
                 ${STATE.pendingBackupInspect ? renderBackupPreviewBox(STATE.pendingBackupInspect) : ''}
@@ -26499,9 +27671,9 @@ html.light-theme .mq-bottom-tab.active {
             </div>
           </div>
 
-          <!-- Topic Vocabulary CSV / Excel / JSON Import & Export (Requirement 4.4) -->
+          <!-- Topic Vocabulary CSV / Excel / JSON Import & Export (Preserved 100%) -->
           <div class="mq-card p-5 space-y-4">
-            <h3 class="font-bold text-base flex items-center gap-2"><span>📄</span><span>Topic & Vocabulary Import / Export (CSV, Excel, JSON)</span></h3>
+            <h3 class="font-bold text-base flex items-center gap-2"><span>📄</span><span>Topic &amp; Vocabulary Import / Export (CSV, Excel, JSON)</span></h3>
             <p class="text-xs text-slate-400">
               Siapkan ratusan kosakata di Excel/CSV menggunakan kolom standar: <code class="text-amber-300">topic_name, target_language, meaning_language, mandarin, hanzi, pinyin, meaning, example, notes, tags</code>.
             </p>
@@ -26540,20 +27712,47 @@ html.light-theme .mq-bottom-tab.active {
       `;
     }
     const c = inspected.manifest.counts || {};
+    const fmtMB = global.MQBackup.formatBytesMB;
+    const integrityBadge = inspected.integrityStatus === 'verified'
+      ? '<span class="px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40">✓ Integritas Terverifikasi</span>'
+      : '<span class="px-2 py-0.5 rounded-full bg-amber-500/20 text-amber-200 border border-amber-500/40">ℹ️ Format Legacy (Tanpa Checksum)</span>';
+    const formatBadge = inspected.backupType === global.MQBackup.BACKUP_TYPE_STRUCTURED
+      ? (inspected.wasGzip ? 'JSON Gzip (.json.gz)' : 'Structured JSON')
+      : (inspected.sourceFormat === 'zip' ? 'Logical DB (.zip)' : 'Legacy JSON');
+
     return `
       <div class="p-4 rounded-xl bg-slate-900 border border-cyan-500/40 space-y-3 text-xs">
-        <div class="font-bold text-cyan-300">✓ Backup Valid (Schema v${inspected.manifest.schemaVersion} · Diekspor ${esc(inspected.manifest.exportedAt?.slice(0, 10))})</div>
-        <div class="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono text-[11px]">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="font-bold text-cyan-300">✓ Backup Valid · ${esc(formatBadge)} · ${fmtMB(inspected.fileSizeBytes || 0)}</div>
+          ${integrityBadge}
+        </div>
+        <div class="text-[11px] text-slate-400">
+          Schema v${inspected.manifest.originalSchemaVersion || inspected.manifest.schemaVersion} · Diekspor ${esc((inspected.manifest.exportedAt || '').slice(0, 19).replace('T', ' '))} · Total <strong class="text-white">${(inspected.totalRecords || 0).toLocaleString('id-ID')}</strong> entri (${inspected.activeStoresCount || 0} tabel)
+        </div>
+        ${inspected.migrationApplied ? `
+          <div class="p-2.5 rounded-lg bg-indigo-500/15 border border-indigo-400/40 text-[11px] text-indigo-200">
+            🔄 <strong>Migrasi Otomatis Siap:</strong> Schema v${inspected.migrationApplied.fromVersion} → v${inspected.migrationApplied.toVersion} (non-destruktif).
+          </div>
+        ` : ''}
+        ${Array.isArray(inspected.warnings) && inspected.warnings.length > 0 ? `
+          <div class="p-2.5 rounded-lg bg-amber-500/10 border border-amber-500/30 text-[11px] text-amber-200 space-y-0.5">
+            ${inspected.warnings.map(w => `<div>• ${esc(w)}</div>`).join('')}
+          </div>
+        ` : ''}
+        <div class="grid grid-cols-2 sm:grid-cols-3 gap-2 font-mono text-[11px] bg-slate-950/70 p-2.5 rounded-lg border border-slate-800">
           <div>Users: <strong>${c.Users || 0}</strong></div>
           <div>Topics: <strong>${c.Topics || 0}</strong></div>
           <div>Vocabulary: <strong>${c.Vocabulary || 0}</strong></div>
-          <div>StudyPlans: <strong>${c.StudyPlans || 0}</strong></div>
+          <div>SRS: <strong>${c.SRSRecords || 0}</strong></div>
+          <div>Courses: <strong>${c.Courses || 0}</strong></div>
+          <div>Arcade/Pace: <strong>${(c.CourseArcadeScores || 0) + (c.EndlessArenaSessions || 0)}</strong></div>
           <div>Sessions: <strong>${c.LearningSessions || 0}</strong></div>
-          <div>XP Ledger: <strong>${c.XPTransactions || 0}</strong></div>
+          <div>Achievements: <strong>${c.UserAchievements || 0}</strong></div>
+          <div>Diary/Pets: <strong>${(c.CoupleDiaryEntries || 0) + (c.UserPetCollection || 0)}</strong></div>
         </div>
-        <div class="flex flex-wrap gap-2 pt-2">
-          <button type="button" onclick="MQApp.executeBackupRestore('merge')" class="mq-btn mq-btn-emerald text-xs flex-1">🔀 Merge Data (Gabungkan Tanpa Duplikat)</button>
-          <button type="button" onclick="MQApp.executeBackupRestore('replace')" class="mq-btn mq-btn-danger text-xs flex-1">♻️ Replace Database (Auto-Backup Lama)</button>
+        <div class="flex flex-wrap gap-2 pt-1">
+          <button type="button" onclick="MQApp.executeBackupRestore('merge')" class="mq-btn mq-btn-emerald text-xs flex-1">🔀 Merge Data (Anti-Duplikat)</button>
+          <button type="button" onclick="MQApp.executeBackupRestore('replace')" class="mq-btn mq-btn-danger text-xs flex-1">♻️ Replace Database (Auto-Rollback)</button>
         </div>
       </div>
     `;
@@ -30099,23 +31298,38 @@ html.light-theme .mq-bottom-tab.active {
       }
     },
 
+    _setBackupProgress(pct, label) {
+      const box = document.getElementById('bkp-progress-box');
+      const bar = document.getElementById('bkp-progress-bar');
+      const pctEl = document.getElementById('bkp-progress-pct');
+      const lblEl = document.getElementById('bkp-progress-label');
+      if (!box) return;
+      if (pct === null) {
+        box.classList.add('hidden');
+        return;
+      }
+      box.classList.remove('hidden');
+      const clamped = Math.max(0, Math.min(100, Math.round(pct)));
+      if (bar) bar.style.width = `${clamped}%`;
+      if (pctEl) pctEl.textContent = `${clamped}%`;
+      if (lblEl && label) lblEl.textContent = label;
+    },
+
     updateBackupSizePreview() {
       const stats = STATE.lastBackupSizeStats;
       if (!stats || !global.MQBackup) return;
       const excludeLargeMedia = Boolean(document.getElementById('bkp-exclude-large-media')?.checked);
-      const estBytes = excludeLargeMedia ? stats.liteExportBytes : stats.totalBytes;
+      const estBytes = excludeLargeMedia ? stats.estimatedLiteZipBytes : stats.estimatedZipBytes;
       const estEl = document.getElementById('bkp-export-est-mb');
       const noteEl = document.getElementById('bkp-export-est-note');
       const btnMbEl = document.getElementById('bkp-btn-zip-mb');
       if (estEl) estEl.textContent = `~${global.MQBackup.formatBytesMB(estBytes)}`;
-      if (btnMbEl) btnMbEl.textContent = global.MQBackup.formatBytesMB(estBytes, { includeKBWhenSmall: false });
+      if (btnMbEl) btnMbEl.textContent = global.MQBackup.formatBytesMB(estBytes);
       if (noteEl) {
         if (excludeLargeMedia && stats.largeMediaBytes > 0) {
-          noteEl.textContent = `Media foto dikecualikan (hemat ${global.MQBackup.formatBytesMB(stats.largeMediaBytes)})`;
-        } else if (stats.largeMediaBytes > 0) {
-          noteEl.textContent = `Termasuk ${global.MQBackup.formatBytesMB(stats.largeMediaBytes)} media foto (bisa dikecualikan di bawah)`;
+          noteEl.textContent = `Media foto dikecualikan (hemat ${global.MQBackup.formatBytesMB(stats.largeMediaBytes)}) · JSON: ${global.MQBackup.formatBytesMB(stats.liteExportBytes)}`;
         } else {
-          noteEl.textContent = 'Siap diekspor penuh (.ZIP / .JSON)';
+          noteEl.textContent = `JSON mentah: ${global.MQBackup.formatBytesMB(stats.exactUserJsonBytes)}${stats.largeMediaBytes > 0 ? ` · Media: ${global.MQBackup.formatBytesMB(stats.largeMediaBytes)}` : ''}`;
         }
       }
     },
@@ -30123,7 +31337,53 @@ html.light-theme .mq-bottom-tab.active {
     async refreshBackupSizeStats() {
       await renderActiveMainView();
       if (STATE.lastBackupSizeStats && global.MQBackup) {
-        showToast(`Ukuran Local DB terbaru: ${global.MQBackup.formatBytesMB(STATE.lastBackupSizeStats.totalBytes)}`, 'info');
+        showToast(`Data pengguna: ${global.MQBackup.formatBytesMB(STATE.lastBackupSizeStats.userDataBytes)} (Total DB: ${global.MQBackup.formatBytesMB(STATE.lastBackupSizeStats.totalBytes)})`, 'info');
+      }
+    },
+
+    async handleCleanupSafeCache() {
+      try {
+        this._setBackupProgress(10, 'Memulai pembersihan cache sementara...');
+        const res = await global.MQBackup.cleanupSafeCache({
+          onProgress: (p, m) => this._setBackupProgress(p, m)
+        });
+        this._setBackupProgress(null);
+        if (res.reclaimedBytes > 0 || res.removedLocalStorageKeys > 0 || res.trimmedBackupMetadata > 0 || res.strippedSvgSnapshots > 0 || res.clearedTempEnemies > 0) {
+          showToast(`Cache dibersihkan! Hemat ${global.MQBackup.formatBytesMB(res.reclaimedBytes)} (LS: ${res.removedLocalStorageKeys}, Meta: ${res.trimmedBackupMetadata}, SVG: ${res.strippedSvgSnapshots}, Temp: ${res.clearedTempEnemies}).`, 'success');
+        } else {
+          showToast('Penyimpanan sudah bersih — tidak ada cache sementara yang perlu dihapus.', 'info');
+        }
+        await renderActiveMainView();
+      } catch (err) {
+        this._setBackupProgress(null);
+        showToast(err.message || 'Gagal membersihkan cache sementara.', 'error');
+      }
+    },
+
+    async handleExportStructuredJson(compressGzip = false) {
+      try {
+        const excludeLargeMedia = Boolean(document.getElementById('bkp-exclude-large-media')?.checked);
+        this._setBackupProgress(5, 'Menyiapkan Structured JSON Backup...');
+        const pkg = await global.MQBackup.exportStructuredJsonBackup({
+          userId: STATE.currentUser.id,
+          compressGzip,
+          excludeLargeMedia,
+          onProgress: (p, m) => this._setBackupProgress(p, m)
+        });
+        const dateStr = global.MQDB.getTodayStr();
+        const sizeLabel = global.MQBackup.formatBytesMB(pkg.fileSizeBytes);
+        if (pkg.usedGzip) {
+          triggerDownload(`mandarin_quest_backup_${dateStr}.json.gz`, pkg.fileBytes, 'application/gzip');
+          showToast(`JSON Backup terkompresi (.JSON.GZ · ${sizeLabel} dari ${global.MQBackup.formatBytesMB(pkg.uncompressedSizeBytes)} · ${pkg.totalRecords} data) berhasil diunduh!`, 'success');
+        } else {
+          triggerDownload(`mandarin_quest_backup_${dateStr}.json`, pkg.jsonString, 'application/json;charset=utf-8');
+          showToast(`Structured JSON Backup (.JSON · ${sizeLabel} · ${pkg.totalRecords} data) berhasil diunduh!`, 'success');
+        }
+        this._setBackupProgress(null);
+        await renderActiveMainView();
+      } catch (err) {
+        this._setBackupProgress(null);
+        showToast(err.message || 'Gagal mengekspor JSON Backup.', 'error');
       }
     },
 
@@ -30131,10 +31391,12 @@ html.light-theme .mq-bottom-tab.active {
       try {
         const pass = document.getElementById('bkp-encrypt-pass')?.value || '';
         const excludeLargeMedia = Boolean(document.getElementById('bkp-exclude-large-media')?.checked);
+        this._setBackupProgress(5, 'Menyiapkan Logical Database Backup...');
         const pkg = await global.MQBackup.buildBackupPackage({
           userId: STATE.currentUser.id,
           encryptPassword: pass,
-          excludeLargeMedia
+          excludeLargeMedia,
+          onProgress: (p, m) => this._setBackupProgress(p, m)
         });
         const dateStr = global.MQDB.getTodayStr();
         const sizeLabel = global.MQBackup.formatBytesMB(kind === 'json' ? pkg.jsonSizeBytes : pkg.zipSizeBytes);
@@ -30143,10 +31405,12 @@ html.light-theme .mq-bottom-tab.active {
         } else {
           triggerDownload(`mandarin_quest_full_backup_${dateStr}.zip`, pkg.zipBytes, 'application/zip');
         }
-        showToast(`Paket Complete Database Backup (.${kind.toUpperCase()} · ${sizeLabel}) berhasil dibuat dan diunduh!`, 'success');
+        this._setBackupProgress(null);
+        showToast(`Logical Database Backup (.${kind.toUpperCase()} · ${sizeLabel} · ${pkg.totalRecords} data) berhasil dibuat dan diunduh!`, 'success');
         await renderActiveMainView();
       } catch (err) {
-        showToast(err.message, 'error');
+        this._setBackupProgress(null);
+        showToast(err.message || 'Gagal membuat Database Backup.', 'error');
       }
     },
 
@@ -30154,27 +31418,40 @@ html.light-theme .mq-bottom-tab.active {
       const file = e.target.files?.[0];
       if (!file) return;
       try {
+        this._setBackupProgress(10, `Memvalidasi ${file.name}...`);
         const ab = await file.arrayBuffer();
         STATE.pendingBackupFileBytes = new Uint8Array(ab);
         const pass = document.getElementById('bkp-import-pass')?.value || '';
-        STATE.pendingBackupInspect = await global.MQBackup.inspectBackupFile(STATE.pendingBackupFileBytes, pass);
+        STATE.pendingBackupInspect = await global.MQBackup.inspectBackupFile(STATE.pendingBackupFileBytes, pass, {
+          onProgress: (p, m) => this._setBackupProgress(p, m)
+        });
+        this._setBackupProgress(null);
         await renderActiveMainView();
       } catch (err) {
-        showToast(err.message, 'error');
+        this._setBackupProgress(null);
+        STATE.pendingBackupInspect = null;
+        showToast(err.message || 'File backup tidak valid atau korup.', 'error');
+        await renderActiveMainView();
       }
     },
 
     async reInspectBackupWithPassword() {
       if (!STATE.pendingBackupFileBytes) {
-        showToast('Pilih file backup (.zip atau .json) terlebih dahulu.', 'error');
+        showToast('Pilih file backup (.json, .json.gz, atau .zip) terlebih dahulu.', 'error');
         return;
       }
       try {
+        this._setBackupProgress(10, 'Memvalidasi ulang file backup...');
         const pass = document.getElementById('bkp-import-pass')?.value || '';
-        STATE.pendingBackupInspect = await global.MQBackup.inspectBackupFile(STATE.pendingBackupFileBytes, pass);
+        STATE.pendingBackupInspect = await global.MQBackup.inspectBackupFile(STATE.pendingBackupFileBytes, pass, {
+          onProgress: (p, m) => this._setBackupProgress(p, m)
+        });
+        this._setBackupProgress(null);
+        showToast('Validasi backup berhasil! Periksa ringkasan sebelum melakukan restore.', 'success');
         await renderActiveMainView();
       } catch (err) {
-        showToast(err.message, 'error');
+        this._setBackupProgress(null);
+        showToast(err.message || 'Validasi backup gagal.', 'error');
       }
     },
 
@@ -30183,11 +31460,21 @@ html.light-theme .mq-bottom-tab.active {
         showToast('Validasi file backup terlebih dahulu.', 'error');
         return;
       }
+      if (mode === 'replace') {
+        const ok = typeof global.confirm === 'function'
+          ? global.confirm('Konfirmasi Replace Database:\n\nData pengguna saat ini akan ditimpa dengan isi file backup. Jika terjadi error di tengah proses, database akan otomatis di-rollback ke kondisi sebelum restore.\n\nLanjutkan Replace Database?')
+          : true;
+        if (!ok) return;
+      }
       try {
-        const res = await global.MQBackup.applyDatabaseImport(STATE.pendingBackupInspect.payload, mode);
+        this._setBackupProgress(5, `Memulai restore (${mode.toUpperCase()})...`);
+        const res = await global.MQBackup.applyDatabaseImport(STATE.pendingBackupInspect.payload, mode, {
+          onProgress: (p, m) => this._setBackupProgress(p, m)
+        });
         STATE.pendingBackupInspect = null;
         STATE.pendingBackupFileBytes = null;
-        showToast(`Database berhasil di-import (${mode.toUpperCase()}): +${res.stats.inserted} ditambahkan, ${res.stats.updated} diperbarui.`, 'success');
+        this._setBackupProgress(null);
+        showToast(`Database berhasil dipulihkan (${mode.toUpperCase()}): +${res.stats.inserted} ditambahkan, ${res.stats.updated} diperbarui, ${res.stats.skipped} dilewati.`, 'success');
         const session = await global.MQAuth.getCurrentSession();
         if (session) {
           STATE.currentUser = session.user;
@@ -30195,7 +31482,8 @@ html.light-theme .mq-bottom-tab.active {
         }
         await renderApp();
       } catch (err) {
-        showToast(err.message, 'error');
+        this._setBackupProgress(null);
+        showToast(err.message || 'Restore database gagal.', 'error');
       }
     },
 
